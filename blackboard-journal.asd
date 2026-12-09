@@ -1,7 +1,7 @@
 (defsystem "blackboard-journal"
   :version "0.1.0"
   :description "task-protocol journal adapter for blackboard-protocol"
-  :author "egao1980"
+  :author "Nikolai Matiushev"
   :license "MIT"
   :depends-on ("blackboard-protocol" "task-protocol")
   :serial t
