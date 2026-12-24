@@ -11,7 +11,7 @@
   :in-order-to ((test-op (test-op "blackboard-journal/tests"))))
 
 (defsystem "blackboard-journal/tests"
-  :depends-on ("blackboard-journal" "rove")
+  :depends-on ("blackboard-journal" (:version "rove" "0.15.1") (:version "rove-fixtures" "0.1.2"))
   :pathname "tests"
   :serial t
   :components ((:file "package")
