@@ -11,7 +11,8 @@
 
 (defun %event-of (bb key)
   "The last event of the section KEY of BB as (number metadata kind)."
-  (multiple-value-list (section-last-event bb key)))
+  (multiple-value-bind (number metadata kind) (section-last-event bb key)
+    (list number metadata kind)))
 
 (defun %attributed-board (journal task-id)
   "A journaled board: :A written twice, :B and :C in one update, :GONE removed,
@@ -130,3 +131,78 @@ a workspace that wrote :W."
   (let ((bb (make-blackboard)))
     (write-section bb :a 1)
     (ok (signals (annotate-section bb :a '(:author "eve")) 'blackboard-error))))
+
+;;; Issue #15: the changes of the sections, without the format of the events
+
+(defun %short-changes (bb &rest arguments)
+  (loop for change in (apply #'section-changes bb arguments)
+        collect (list (getf change :kind) (getf change :key) (getf change :value)
+                      (getf (getf change :metadata) :author))))
+
+(deftest the-changes-of-the-sections
+  (let ((bb (%attributed-board (task:make-in-memory-journal) "changes")))
+    (ok (equal '((:write :a 1 "ann") (:write :gone 0 "ann") (:write :a 2 "bob")
+                 (:write :b "b" "bob") (:write :c "c" "bob") (:remove :gone nil "bob")
+                 (:write :plain t nil))
+               (%short-changes bb)))
+    (testing "the number is that of SECTION-LAST-EVENT"
+      (let ((changes (section-changes bb :keys '(:a))))
+        (ok (equal '(1 2) (mapcar (lambda (change) (getf change :value)) changes)))
+        (ok (eql (section-last-event bb :a) (getf (second changes) :event)))
+        (ok (every (lambda (change) (getf change :time)) changes))
+        (ok (equal '((:write :a 2 "bob"))
+                   (%short-changes bb :keys '(:a) :after (getf (first changes) :event))))
+        (ok (null (section-changes bb :keys '(:a) :after (getf (second changes) :event))))))
+    (ok (null (section-changes (make-blackboard))) "no journal, no changes")))
+
+(deftest-parametrize the-changes-after-a-snapshot
+    ((compact) :ids ("kept" "compacted")
+     (nil)
+     (t))
+  (let* ((journal (task:make-in-memory-journal))
+         (bb (%attributed-board journal "changes"))
+         (before (section-changes bb)))
+    (snapshot-blackboard bb :compact compact)
+    (write-section bb :a 3)
+    (let ((changes (section-changes bb)))
+      (if compact
+          ;; what the snapshot knows: the last change of each section
+          (ok (null (set-exclusive-or
+                     '((:write :a 2 "bob") (:write :b "b" "bob") (:write :c "c" "bob")
+                       (:remove :gone nil "bob") (:write :plain t nil) (:write :a 3 nil))
+                     (%short-changes bb) :test #'equal)))
+          (ok (equal before (butlast changes))))
+      (ok (apply #'<= (mapcar (lambda (change) (getf change :event)) changes)))
+      (let ((replayed (%replay-of journal "changes")))
+        (enable-blackboard-journal replayed journal :task-id "changes")
+        (ok (equal changes (section-changes replayed)))))))
+
+(defun %since (bb key)
+  (nth-value 3 (section-last-event bb key)))
+
+(deftest-parametrize since-when-a-section-is-there
+    ((how) :ids ("events" "compacted")
+     (:events)
+     (:compacted))
+  (let* ((journal (task:make-in-memory-journal))
+         (bb (make-journaled-blackboard :journal journal :task-id "since")))
+    (flet ((reopened ()
+             (when (eq how :compacted)
+               (snapshot-blackboard bb :compact t))
+             (setf bb (%replay-of journal "since"))
+             (enable-blackboard-journal bb journal :task-id "since")))
+      (write-section bb :a 1)
+      (let ((first (section-last-event bb :a)))
+        (ok (eql first (%since bb :a)))
+        (write-section bb :a 2)
+        (annotate-section bb :a '(:author "ann"))
+        (ok (eql first (%since bb :a)) "another value, and a note, are no new section")
+        (reopened)
+        (ok (eql first (%since bb :a)))
+        (remove-section bb :a)
+        (ok (null (%since bb :a)))
+        (reopened)
+        (write-section bb :a 3)
+        (write-section bb :a 4)
+        (reopened)
+        (ok (< first (%since bb :a) (section-last-event bb :a)))))))

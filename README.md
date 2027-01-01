@@ -49,9 +49,10 @@ SQL durability is `task-backend-sql` under the same journal handle.
 ```
 
 - **`:metadata`** of `enable-blackboard-journal` and `make-journaled-blackboard`: a function of the board and its `section-change` list, called once per update, in the writing thread with the board's lock held. The plist it returns is kept in the event of the update, so a write and its author are one event. Metadata that cannot be serialized refuses the write, like a value.
-- **`(section-last-event board key)`** → the number of the event that wrote or removed the section last, its metadata, and `:write` or `:remove`. The number names that version of the section: it is the same after a replay, a snapshot and a compaction. A replayed board answers like the one that was journaled.
+- **`(section-last-event board key)`** → the number of the event that wrote or removed the section last, its metadata, and `:write` or `:remove`. The number names that version of the section: it is the same after a replay, a snapshot and a compaction. A replayed board answers like the one that was journaled. The fourth value (0.8.0) is the number of the event since which the section is there: its first write after it was removed last. Two versions with the same one have no removal between them, also when the journal was compacted.
+- **`(section-changes board &key after keys)`** (0.8.0) → the changes of the root board's sections that the journal has, oldest first, as plists `(:event :time :kind :key :value :metadata)`. `:after` is an event number. After a compaction the journal has of the time before the last change of each section and no more; those have no `:time`. It reads the whole journal of the task.
 - **`(annotate-section board key metadata)`** replaces the metadata of a section that did not change, as an `"annotate-section"` event. The value and the number stay and no watcher fires.
-- A snapshot keeps the last event of each section. One taken before 0.7.0 does not have them: its sections answer NIL until they are written again.
+- A snapshot keeps the last event of each section. One taken before 0.7.0 does not have them: its sections answer NIL until they are written again. One taken before 0.8.0 does not say since when they are there.
 
 ## Snapshots
 
