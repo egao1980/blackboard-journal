@@ -132,6 +132,30 @@ a workspace that wrote :W."
     (write-section bb :a 1)
     (ok (signals (annotate-section bb :a '(:author "eve")) 'blackboard-error))))
 
+(deftest-parametrize last-event-of-a-sensitive-name-after-a-snapshot
+    ((compact) :ids ("snapshot" "compacted") (nil) (t))
+  ;; #20: the number after :team/secrets was hidden in the snapshot
+  (let* ((journal (task:make-in-memory-journal))
+         (bb (make-journaled-blackboard :journal journal :task-id "t" :metadata #'%who)))
+    (let ((*who* '(:author "ann" :password "p1")))
+      (write-section bb :team/secrets 1)
+      (write-section bb :plan 2))
+    (snapshot-blackboard bb :compact compact)
+    (let ((replayed (%replay-of journal "t")))
+      (ok (equal '(2 (:author "ann" :password (:secret-ref "password")) :write 2)
+                 (multiple-value-list (section-last-event replayed :team/secrets))))
+      (ok (eql 3 (section-last-event replayed :plan))))))
+
+(deftest last-events-of-a-snapshot-before-0.8.2
+  (let ((journal (task:make-in-memory-journal)))
+    (%record-steps journal "t"
+                   '(("snapshot-blackboard"
+                      . (:sections ((:plan 2)) :events ((:plan 7 :write (:author "ann") 7))
+                         :steps nil))))
+    (ok (equal '(7 (:author "ann") :write 7)
+               (multiple-value-list
+                (section-last-event (%replay-of journal "t") :plan))))))
+
 ;;; Issue #15: the changes of the sections, without the format of the events
 
 (defun %short-changes (bb &rest arguments)
