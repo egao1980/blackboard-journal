@@ -2,7 +2,7 @@
 
 ;;; Single persistence spine: section updates, KSAR agenda, workspace
 ;;; fork/merge are task-protocol journal events. Replay rebuilds the board.
-;;; No parallel snapshot layer.
+;;; A snapshot is one more event of the same journal, not a second store.
 ;;;
 ;;; Order. A section update is journaled by a section-write interceptor:
 ;;; inside the lock of the board written, before the commit, one event per
@@ -50,6 +50,40 @@
     (setf (durable-task-journal task) journal)
     (make-instance 'blackboard-journal :journal journal :task task)))
 
+(defun %step-number (event)
+  "The number in the idempotency key of a board step, \"name/N\"; NIL for an
+   event without one."
+  (let* ((key (and (typep event 'step-completed)
+                   (step-idempotency-key event)))
+         (slash (and (stringp key) (position #\/ key :from-end t))))
+    (and slash (parse-integer key :start (1+ slash) :junk-allowed t))))
+
+(defun %snapshot-step-events (snapshot)
+  "The steps a JOURNAL-SNAPSHOT of COMPACT-JOURNAL holds, oldest first."
+  (let ((steps (mapcar (lambda (step)
+                         (if (listp step) (event-from-plist step) step))
+                       (snapshot-steps snapshot))))
+    (stable-sort steps #'<
+                 :key (lambda (step)
+                        (or (event-seq step) (%step-number step) 0)))))
+
+(defun %expand-events (events)
+  "EVENTS with each JOURNAL-SNAPSHOT replaced by the steps it holds."
+  (loop for event in events
+        if (typep event 'journal-snapshot)
+          append (%snapshot-step-events event)
+        else
+          collect event))
+
+(defun %journal-count (journal task)
+  "The number the newest event of TASK has: the largest number in a board
+   step's key, or the number of events when that is more. A journal that lost
+   its oldest events keeps its numbering this way."
+  (let ((events (journal-events journal task)))
+    (reduce #'max (%expand-events events)
+            :key (lambda (event) (or (%step-number event) 0))
+            :initial-value (length events))))
+
 (defun enable-blackboard-journal (bb journal &key task task-id)
   "Attach JOURNAL as the persistence spine of BB (keyed by the root board).
 
@@ -74,7 +108,7 @@
       (let ((*task* task)
             (*journal* journal))
         (ensure-task-running task journal))
-      (setf (%journal-event-count ctx) (length (journal-events journal task)))
+      (setf (%journal-event-count ctx) (%journal-count journal task))
       (dolist (ws workspaces)
         (setf (gethash (workspace-blackboard ws) (%journal-workspace-names ctx))
               (workspace-name ws))))
@@ -120,26 +154,31 @@
     ((typep parent 'workspace) (workspace-name parent))
     (t parent)))
 
+(defun %append-step-locked (ctx name result)
+  "Append the board step NAME with RESULT as the next event of CTX's task.
+   The caller holds the lock of CTX."
+  (let* ((task (blackboard-journal-task ctx))
+         (journal (blackboard-journal-journal ctx))
+         (*task* task)
+         (*journal* journal)
+         (number (1+ (%journal-event-count ctx)))
+         (event (make-instance 'step-completed
+                               :task-id (durable-task-id task)
+                               :name name
+                               :result result
+                               :idempotency-key
+                               (format nil "~a/~d" name number))))
+    (append-event journal event)
+    (setf (%journal-event-count ctx) number)
+    (apply-event task event)
+    event))
+
 (defun %append-step (ctx name result)
   "Append the board step NAME with RESULT as the next event of CTX's task."
   (unless *replaying-blackboard*
-    (let ((task (blackboard-journal-task ctx))
-          (journal (blackboard-journal-journal ctx))
-          (result (canonicalize-value result)))
+    (let ((result (canonicalize-value result)))
       (conc:with-lock ((%journal-lock ctx))
-        (let* ((*task* task)
-               (*journal* journal)
-               (number (1+ (%journal-event-count ctx)))
-               (event (make-instance 'step-completed
-                                     :task-id (durable-task-id task)
-                                     :name name
-                                     :result result
-                                     :idempotency-key
-                                     (format nil "~a/~d" name number))))
-          (append-event journal event)
-          (setf (%journal-event-count ctx) number)
-          (apply-event task event)
-          event)))))
+        (%append-step-locked ctx name result)))))
 
 (defun %append-board-step (bb name result)
   (let ((ctx (board-journal-ctx bb)))
@@ -254,65 +293,167 @@
     (loop for (board . changes) in (first *replay-merge-changes*)
           do (%apply-changes board (mapcar #'%undo-change changes)))))
 
-(defun apply-board-event (board event)
-  "Apply one journal EVENT to BOARD. Unknown events are ignored."
+(defun %apply-board-step (board name r)
+  "Apply the board step NAME with its journaled result R to the root BOARD.
+   A step with another name is ignored."
   (cond
-    ((not (typep event 'step-completed))
-     board)
-    ((equal (step-name event) "write-section")
-     (let* ((r (step-result event))
-            (target (%target-board board (getf r :workspace))))
-       (write-section target (getf r :key) (getf r :value))
-       board))
-    ((equal (step-name event) "remove-section")
-     (let* ((r (step-result event))
-            (target (%target-board board (getf r :workspace))))
-       (remove-section target (getf r :key))
-       board))
-    ((equal (step-name event) "update-sections")
-     (let* ((r (step-result event))
-            (target (%target-board board (getf r :workspace))))
-       (%apply-changes target (getf r :changes))
-       board))
-    ((equal (step-name event) "fork-workspace")
-     (let ((r (step-result event)))
-       (unless (get-workspace board (getf r :name))
-         (fork-workspace board (getf r :name)
-                         :parent (getf r :parent)
-                         :max-steps (getf r :max-steps)))
-       board))
-    ((equal (step-name event) "merge-workspace")
-     (let* ((r (step-result event))
-            (ws (get-workspace board (getf r :name))))
+    ((equal name "write-section")
+     (write-section (%target-board board (getf r :workspace))
+                    (getf r :key) (getf r :value)))
+    ((equal name "remove-section")
+     (remove-section (%target-board board (getf r :workspace)) (getf r :key)))
+    ((equal name "update-sections")
+     (%apply-changes (%target-board board (getf r :workspace))
+                     (getf r :changes)))
+    ((equal name "fork-workspace")
+     (unless (get-workspace board (getf r :name))
+       (fork-workspace board (getf r :name)
+                       :parent (getf r :parent)
+                       :max-steps (getf r :max-steps))))
+    ((equal name "merge-workspace")
+     (let ((ws (get-workspace board (getf r :name))))
        (when (and ws (not (eq (workspace-status ws) :completed)))
          (if (getf r :committed)
              (%complete-merged-workspace board ws)
              ;; An event of 0.1.0: the merge is all the journal has.
-             (merge-workspace ws :strategy (or (getf r :strategy) :overwrite))))
-       board))
-    ((equal (step-name event) "enqueue-ksar")
-     (let* ((r (step-result event))
-            (ws-name (getf r :workspace))
+             (merge-workspace ws :strategy (or (getf r :strategy) :overwrite))))))
+    ((equal name "snapshot-blackboard")
+     (%restore-snapshot board r))
+    ((equal name "enqueue-ksar")
+     (let* ((ws-name (getf r :workspace))
             (ws (and ws-name (get-workspace board ws-name)))
             (target (or (and ws (workspace-blackboard ws)) board))
-            (*replay-apply-agenda* t)
-            (ksar (make-ksar :id (getf r :id)
-                             :watcher-id (getf r :watcher-id)
-                             :workspace ws
-                             :blackboard target
-                             :triggered-key (getf r :triggered-key)
-                             :priority (or (getf r :priority) 0)
-                             :status (or (getf r :status) :pending)
-                             :step (or (getf r :step) 0))))
-       (enqueue-ksar board ksar)
-       board))
-    (t board)))
+            (*replay-apply-agenda* t))
+       (enqueue-ksar board (make-ksar :id (getf r :id)
+                                      :watcher-id (getf r :watcher-id)
+                                      :workspace ws
+                                      :blackboard target
+                                      :triggered-key (getf r :triggered-key)
+                                      :priority (or (getf r :priority) 0)
+                                      :status (or (getf r :status) :pending)
+                                      :step (or (getf r :step) 0)))))))
+
+(defun apply-board-event (board event)
+  "Apply one journal EVENT to BOARD and return BOARD.
+
+   A board step is applied as it was journaled. A JOURNAL-SNAPSHOT of
+   TASK-PROTOCOL:COMPACT-JOURNAL applies the board steps it holds, oldest
+   first. Any other event is ignored."
+  (typecase event
+    (journal-snapshot
+     (dolist (step (%snapshot-step-events event))
+       (apply-board-event board step)))
+    (step-completed
+     (%apply-board-step board (step-name event) (step-result event))))
+  board)
+
+;;; Snapshots. A snapshot is the board step "snapshot-blackboard": the root's
+;;; sections as they are, and what else the board is made of as the steps that
+;;; made it (forks, the updates of workspaces, merges, the KSARs still on the
+;;; agenda). The steps are taken from the journal, so a workspace comes back
+;;; with its own writes and removals and its status, which the board does not
+;;; give out.
+
+(defun %snapshot-step-p (event)
+  (and (typep event 'step-completed)
+       (equal (step-name event) "snapshot-blackboard")))
+
+(defun %retained-steps (events tail-length pending-ids)
+  "What a snapshot keeps of EVENTS besides the root's sections, as a list of
+   (name result), oldest first.
+
+   Kept: each fork, each update of a workspace, each merge, and the KSARs that
+   are still to run. A merge is kept as :COMMITTED: the root's sections in the
+   snapshot already have what it wrote. A KSAR is still to run when its id is
+   in PENDING-IDS (the agenda, read before the last TAIL-LENGTH events were
+   appended) or when it is one of those last events."
+  (let ((kept nil)                      ; (in-tail-p name result), newest first
+        (tail-start (- (length events) tail-length)))
+    (loop for event in events
+          for position from 0
+          for in-tail-p = (>= position tail-start)
+          when (typep event 'step-completed)
+            do (let ((name (step-name event))
+                     (r (step-result event)))
+                 (cond
+                   ((equal name "snapshot-blackboard")
+                    (setf kept (loop for (step-name step-result)
+                                       in (reverse (getf r :steps))
+                                     collect (list in-tail-p
+                                                   step-name step-result))))
+                   ((member name '("write-section" "remove-section"
+                                   "update-sections")
+                            :test #'equal)
+                    (when (getf r :workspace)
+                      (push (list in-tail-p name r) kept)))
+                   ((equal name "merge-workspace")
+                    (push (list in-tail-p name
+                                (list :name (getf r :name)
+                                      :strategy (getf r :strategy)
+                                      :committed t))
+                          kept))
+                   ((member name '("fork-workspace" "enqueue-ksar")
+                            :test #'equal)
+                    (push (list in-tail-p name r) kept)))))
+    (loop for (in-tail-p name r) in (nreverse kept)
+          when (or in-tail-p
+                   (not (equal name "enqueue-ksar"))
+                   (member (getf r :id) pending-ids :test #'equal))
+            collect (list name r))))
+
+(defun snapshot-blackboard (bb)
+  "Append a snapshot of BB's board to its journal, as one event, and return
+   the event. REPLAY-BLACKBOARD then starts from it: the events before the
+   newest snapshot are not applied.
+
+   The snapshot holds the root's sections, every workspace with its own
+   writes, removals and status, and the KSARs on the agenda. It is taken with
+   the root board's lock held, so it is the board at its place in the journal;
+   writers of the root wait for it, and it reads the events since the last
+   snapshot once. A KSAR that left the agenda before the snapshot is not in
+   it. Signals BLACKBOARD-ERROR when BB has no journal."
+  (let* ((root (find-root-bb bb))
+         (ctx (or (board-journal-ctx root)
+                  (error 'blackboard-error
+                         :message "a snapshot of a board that has no journal")))
+         (journal (blackboard-journal-journal ctx))
+         (task (blackboard-journal-task ctx))
+         (count-before (conc:with-lock ((%journal-lock ctx))
+                         (%journal-event-count ctx)))
+         (pending-ids (mapcar #'ksar-id (agenda-contents root))))
+    (update-sections
+     root
+     (lambda (update)
+       (let ((sections (canonicalize-value
+                        (loop for key in (list-sections update)
+                              collect (list key (read-section update key))))))
+         (conc:with-lock ((%journal-lock ctx))
+           (let* ((events (%expand-events (journal-events journal task)))
+                  (tail-length (- (%journal-event-count ctx) count-before))
+                  (steps (%retained-steps events tail-length pending-ids)))
+             (%append-step-locked ctx "snapshot-blackboard"
+                                  (list :sections sections
+                                        :steps steps)))))))))
+
+(defun %restore-snapshot (board r)
+  "Put the journaled snapshot R on the root BOARD: its sections as one update,
+   then the steps it kept."
+  (%apply-changes board (loop for (key value) in (getf r :sections)
+                              collect (list :write key value)))
+  (loop for (name result) in (getf r :steps)
+        do (%apply-board-step board name result)))
 
 (defun replay-blackboard (journal &key blackboard task task-id)
   "Rebuild BOARD (sections + agenda + workspace tree) from JOURNAL.
-   TASK defaults to id \"blackboard\"."
+   TASK defaults to id \"blackboard\".
+
+   With a snapshot in JOURNAL (SNAPSHOT-BLACKBOARD) the replay starts from the
+   newest one and applies the events after it; the events before it are not
+   applied. Without one every event is applied, oldest first."
   (let* ((*replaying-blackboard* t)
          (task (or task (make-durable-task :id (or task-id "blackboard"))))
-         (bb (or blackboard (make-blackboard))))
-    (dolist (event (journal-events journal task) bb)
+         (bb (or blackboard (make-blackboard)))
+         (events (%expand-events (journal-events journal task)))
+         (newest (position-if #'%snapshot-step-p events :from-end t)))
+    (dolist (event (if newest (nthcdr newest events) events) bb)
       (apply-board-event bb event))))

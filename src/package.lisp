@@ -14,6 +14,7 @@
            #:board-journal-task
            #:replay-blackboard
            #:apply-board-event
-           #:*replaying-blackboard*))
+           #:*replaying-blackboard*
+           #:snapshot-blackboard))
 
 (in-package #:blackboard-journal)

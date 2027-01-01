@@ -1,6 +1,6 @@
 # blackboard-journal
 
-`task-protocol` journal adapter for [`blackboard-protocol`](https://github.com/egao1980/blackboard-protocol). Section updates, KSAR enqueue, and workspace fork/merge append journal events. `replay-blackboard` rebuilds the board. No snapshot layer.
+`task-protocol` journal adapter for [`blackboard-protocol`](https://github.com/egao1980/blackboard-protocol). Section updates, KSAR enqueue, and workspace fork/merge append journal events. `replay-blackboard` rebuilds the board, from the newest snapshot when there is one.
 
 Protocol core stays dep-free. This is the persistence adapter — same split as `task-backend-sql` / `conversation-backend-sql`.
 
@@ -29,6 +29,20 @@ SQL durability is `task-backend-sql` under the same journal handle.
 - **Merge.** The sections a merge changes are journaled as its parent's update. The `"merge-workspace"` event that follows carries `:committed t`: replay completes the workspace and does not merge the sections again, so a `:fail-on-conflict` merge answered by a restart replays as it was answered. A `"merge-workspace"` event of 0.1.0 (no `:committed`) is replayed by merging.
 - **Numbering.** The context counts the events of its task. It reads the journal once, in `enable-blackboard-journal`; an append does not read the history. Use one context per journal and task at a time.
 - `enqueue-ksar`, `fork-workspace` and the `"merge-workspace"` event are appended after the call returns, as before.
+
+## Snapshots
+
+```lisp
+(stack-blackboard-journal:snapshot-blackboard bb)   ; → the journal event
+(stack-blackboard-journal:replay-blackboard journal) ; starts from it
+```
+
+- **One event.** `snapshot-blackboard` appends the board step `"snapshot-blackboard"`: the root's sections (`:sections`, as `(key value)`) and what else the board is made of (`:steps`, as `(name result)`): each fork, each update of a workspace, each merge, each KSAR still on the agenda. A workspace comes back with its own writes, its removals and its status.
+- **Replay starts from the newest snapshot** and applies the events after it. The events before it are not applied. A journal with no snapshot replays as before, every event, oldest first; journals of 0.1.0 and 0.2.0 replay unchanged.
+- **The agenda.** Without a snapshot, replay puts back every KSAR that was ever enqueued. A snapshot keeps only the ones on the agenda when it was taken.
+- **Where it stands in the journal.** The snapshot is taken with the root board's lock held: writers of the root wait, and the snapshot is the board at its place in the journal. It reads the events since the last snapshot once, so take one when the tail has grown, not on every write.
+- **`task-protocol:compact-journal`.** Its `journal-snapshot` event keeps the board steps; replay applies them, oldest first (0.2.0 gave an empty board). It does not shorten a board's history.
+- **Numbering.** `enable-blackboard-journal` continues from the largest number in a board step's key, so a journal that lost its oldest events does not reuse a key.
 
 ## License
 
