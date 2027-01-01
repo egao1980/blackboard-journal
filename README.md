@@ -34,6 +34,7 @@ SQL durability is `task-backend-sql` under the same journal handle.
 - **Names and forks (0.7.1).** Each fork carries its board step number as `:fork-id`. Later events identify their workspace by `:workspace-id`, including the source board of a nested fork. Reusing a name replaces the visible workspace. Late writes to the earlier board still reach its children without changing the replacement. Older events without an ID replay by name, so a previously ambiguous history remains ambiguous.
 - **Without the agenda** (0.6.0). `(replay-blackboard journal :agenda nil)` restores the sections and the workspaces and no KSAR, so that what already ran does not run again. With `:blackboard` the watchers of that board are not activated by the replay, whatever `:agenda` is.
 - **Detach** (0.6.0). `disable-blackboard-journal` takes the journal off a board: nothing is journaled from then on, and the board can be collected. The journal keeps its events and stays open.
+- **Steps of only symbols** (0.8.1). A step such as `(:workspace nil :key :token :value t)` also has `:number`, its own number. In a list of only symbols the redaction of task-protocol 0.10.2 hides the element after a sensitive name, and the section would lose its value (#18).
 - `enqueue-ksar`, `fork-workspace` and the `"merge-workspace"`, `"discard-workspace"` and `"cancel-workspace"` events are appended after the call returns.
 
 ## Who wrote, and why

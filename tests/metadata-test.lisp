@@ -51,7 +51,7 @@ a workspace that wrote :W."
                                    :key #'first :test #'equal))
                      :metadata)))
     (testing "a write with none has the event it had"
-      (ok (equal '(:workspace nil :key :plain :value t)
+      (ok (equal '(:workspace nil :key :plain :value t :number 9)
                  (second (first (last steps))))))))
 
 (deftest last-event-of-a-section
