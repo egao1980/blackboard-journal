@@ -18,6 +18,7 @@
            #:snapshot-blackboard
            #:disable-blackboard-journal
            #:section-last-event
-           #:annotate-section))
+           #:annotate-section
+           #:section-changes))
 
 (in-package #:blackboard-journal)

@@ -57,18 +57,28 @@
 
 (defvar *section-events* (conc:make-weak-hash-table :test 'eq :weakness :key)
   "Board, a root or a workspace's → hash table from section key to the last
-   event of the section on that board: (number kind metadata). Made from the
-   journaled events alone, as they are appended or replayed. Guarded by
+   event of the section on that board: (number kind metadata since). SINCE is the
+   number of its first write after it was removed last; NIL for a removal. Made
+   from the journaled events alone, as they are appended or replayed. Guarded by
    *SECTION-EVENTS-LOCK*.")
 
 (defvar *section-events-lock* (conc:make-lock :name "section-events"))
 
-(defun %note-section-event (board key kind number metadata)
+(defun %note-section-event (board key kind number metadata
+                            &optional (since nil since-p))
+  "Note the last event of the section KEY of BOARD. SINCE is given when it is
+   known, from a snapshot; else it follows from the event before."
   (conc:with-lock (*section-events-lock*)
-    (let ((events (or (gethash board *section-events*)
-                      (setf (gethash board *section-events*)
-                            (make-hash-table :test 'equal)))))
-      (setf (gethash key events) (list number kind metadata)))))
+    (let* ((events (or (gethash board *section-events*)
+                       (setf (gethash board *section-events*)
+                             (make-hash-table :test 'equal))))
+           (last (gethash key events)))
+      (setf (gethash key events)
+            (list number kind metadata
+                  (cond (since-p since)
+                        ((eq kind :remove) nil)
+                        ((eq :write (second last)) (fourth last))
+                        (t number)))))))
 
 (defun %note-changes (board changes number metadata)
   "Note the event NUMBER for CHANGES, (:write key value) and (:remove key)."
@@ -76,7 +86,7 @@
         do (%note-section-event board key kind number metadata)))
 
 (defun %section-events (board)
-  "The last event of each section of BOARD, as (key number kind metadata)."
+  "The last event of each section of BOARD, as (key number kind metadata since)."
   (conc:with-lock (*section-events-lock*)
     (let ((events (gethash board *section-events*)))
       (when events
@@ -86,18 +96,21 @@
 (defun section-last-event (bb key)
   "The journal event that wrote or removed the section KEY of BB last. Values:
    its number, the metadata it has now (ENABLE-BLACKBOARD-JOURNAL :METADATA,
-   ANNOTATE-SECTION), and :WRITE or :REMOVE. All NIL when BB has no such event.
+   ANNOTATE-SECTION), :WRITE or :REMOVE, and the number of the event since which
+   the section is there: its first write after it was removed last. That is NIL
+   after a removal, and for a section a snapshot of 0.7.1 or earlier has. All
+   NIL when BB has no such event.
 
    The number is stable: it is the same after a replay, a snapshot and a
    compaction, and a later event of the journal has a larger one. All sections
    of one update have the same event. BB is a root or a workspace's board; a
    workspace has the events of its own writes, not those of its parent. Read it
    inside UPDATE-SECTIONS of BB for the event of the value read there."
-  (destructuring-bind (&optional number kind metadata)
+  (destructuring-bind (&optional number kind metadata since)
       (conc:with-lock (*section-events-lock*)
         (let ((events (gethash bb *section-events*)))
           (and events (gethash key events))))
-    (values number metadata kind)))
+    (values number metadata kind since)))
 
 (defun %note-annotation (board key metadata)
   (%note-section-event board key :write (section-last-event board key) metadata))
@@ -631,8 +644,8 @@
    the last events of them, then the steps it kept."
   (%apply-changes board (loop for (key value) in (getf r :sections)
                               collect (list :write key value)))
-  (loop for (key number kind metadata) in (getf r :events)
-        do (%note-section-event board key kind number metadata))
+  (loop for (key number kind metadata since) in (getf r :events)
+        do (%note-section-event board key kind number metadata since))
   (loop for (name result number) in (getf r :steps)
         do (%apply-board-step board name result number)))
 
@@ -657,3 +670,59 @@
          (newest (position-if #'%snapshot-step-p events :from-end t)))
     (dolist (event (if newest (nthcdr newest events) events) bb)
       (apply-board-event bb event))))
+
+(defun %snapshot-changes (r seen)
+  "The last change of each section in the snapshot R, as SECTION-CHANGES gives
+   them, but for those in SEEN, a table from section key to the last event."
+  (loop for (key number kind metadata) in (getf r :events)
+        unless (eql number (gethash key seen))
+          collect (list :event number :time nil :kind kind :key key
+                        :value (second (assoc key (getf r :sections) :test #'equal))
+                        :metadata metadata)))
+
+(defun section-changes (bb &key (after 0) keys)
+  "The changes of the sections of BB's root board that its journal has, oldest
+   first, each a plist:
+
+     :EVENT     the number of the event (SECTION-LAST-EVENT); the sections of one
+                update share it
+     :TIME      the timestamp of the event, or NIL when only a snapshot has it
+     :KIND      :WRITE or :REMOVE
+     :KEY       the section
+     :VALUE     what was written
+     :METADATA  the metadata the event was written with
+
+   Only those after the event number AFTER and, with KEYS, of these sections. The
+   changes of workspaces are not among them; a merge is a change.
+
+   After SNAPSHOT-BLACKBOARD :COMPACT the journal has of the time before only the
+   last change of each section. NIL when BB has no journal. Reads the journal of
+   the task once."
+  (let* ((ctx (board-journal-ctx (find-root-bb bb)))
+         (seen (make-hash-table :test 'equal))
+         (found '()))
+    (when ctx
+      (dolist (event (%expand-events (journal-events (blackboard-journal-journal ctx)
+                                                     (blackboard-journal-task ctx))))
+        (when (typep event 'step-completed)
+          (let ((name (step-name event))
+                (r (step-result event)))
+            (dolist (change
+                     (cond
+                       ((equal name "snapshot-blackboard")
+                        (sort (%snapshot-changes r seen) #'<
+                              :key (lambda (change) (getf change :event))))
+                       ((and (member name '("write-section" "remove-section" "update-sections")
+                                     :test #'equal)
+                             (null (getf r :workspace)))
+                        (loop for (kind key value) in (%step-changes name r)
+                              collect (list :event (%step-number event)
+                                            :time (event-timestamp event)
+                                            :kind kind :key key :value value
+                                            :metadata (getf r :metadata))))))
+              (let ((key (getf change :key)))
+                (setf (gethash key seen) (getf change :event))
+                (when (and (> (getf change :event) after)
+                           (or (null keys) (member key keys :test #'equal)))
+                  (push change found)))))))
+      (nreverse found))))
