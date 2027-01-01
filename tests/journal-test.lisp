@@ -640,3 +640,67 @@
       (ok (eq :completed (workspace-status inner)))
       (ok (eql 3 (workspace-max-steps inner)))
       (ng (section-bound-p replayed :y)))))
+
+;;; Issue #10: replay without the agenda; detach a journal.
+
+(deftest-parametrize journal-replay-without-the-agenda
+    ((how)
+     :ids ("events" "snapshot" "compacted" "compacted by task-protocol")
+     (:events) (:snapshot) (:compact) (:task-protocol))
+  (let* ((journal (task:make-in-memory-journal))
+         (bb (%busy-board journal "sections")))
+    (ecase how
+      (:events)
+      (:snapshot (snapshot-blackboard bb))
+      (:compact (snapshot-blackboard bb :compact t))
+      (:task-protocol (task:compact-journal journal (board-journal-task bb))))
+    (update-sections bb (lambda (update)
+                          (write-section update :p 1)
+                          (remove-section update :b)))
+    (enqueue-ksar bb (make-ksar :watcher-id 'late))
+    (let ((replayed (replay-blackboard journal :task-id "sections" :agenda nil)))
+      (ok (equal (%section-alist bb) (%section-alist replayed)))
+      (ok (equal (%workspace-state bb) (%workspace-state replayed)))
+      (ok (= 2 (agenda-size bb)))
+      (ok (zerop (agenda-size replayed)))
+      (ok (= 2 (agenda-size (replay-blackboard journal :task-id "sections")))
+          "the agenda comes back unless it is left out"))))
+
+(deftest journal-replay-without-the-agenda-onto-a-board-with-a-watcher
+  (let* ((journal (task:make-in-memory-journal))
+         (bb (%busy-board journal "watched"))
+         (board (make-blackboard))
+         (calls 0))
+    (watch board :requires '(:a)
+                 :handler (lambda (&rest arguments)
+                            (declare (ignore arguments))
+                            (incf calls)))
+    (ok (eq board (replay-blackboard journal :blackboard board
+                                             :task-id "watched" :agenda nil)))
+    (ok (equal (%section-alist bb) (%section-alist board)))
+    (ok (zerop (agenda-size board)) "replay activates nobody")
+    (ok (zerop calls))))
+
+(deftest journal-disable-detaches-the-board
+  (let* ((journal (task:make-in-memory-journal))
+         (bb (%busy-board journal "detach"))
+         (task (board-journal-task bb))
+         (count (length (task:journal-events journal task))))
+    (ok (disable-blackboard-journal bb) "true when there was a journal")
+    (ok (null (board-journal bb)))
+    (write-section bb :after 1)
+    (fork-workspace bb "late")
+    (ok (eql 1 (read-section bb :after)) "the board works on")
+    (ok (= count (length (task:journal-events journal task)))
+        "and is no longer journaled")
+    (ng (disable-blackboard-journal bb) "false when there was none")
+    (testing "and can be journaled again"
+      (enable-blackboard-journal bb journal :task-id "detach")
+      (write-section bb :again 2)
+      (ok (equal "write-section" (first (first (last (%board-steps bb)))))))))
+
+(deftest journal-disable-takes-a-workspace-board
+  (let* ((bb (make-journaled-blackboard :journal (task:make-in-memory-journal)))
+         (ws (fork-workspace bb "w")))
+    (ok (disable-blackboard-journal (workspace-blackboard ws)))
+    (ok (null (board-journal bb)))))

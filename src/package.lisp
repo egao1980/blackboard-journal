@@ -15,6 +15,7 @@
            #:replay-blackboard
            #:apply-board-event
            #:*replaying-blackboard*
-           #:snapshot-blackboard))
+           #:snapshot-blackboard
+           #:disable-blackboard-journal))
 
 (in-package #:blackboard-journal)

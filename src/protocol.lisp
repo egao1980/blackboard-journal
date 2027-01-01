@@ -24,6 +24,9 @@
 (defvar *replay-apply-agenda* nil
   "When T during replay, ENQUEUE-KSAR is allowed through.")
 
+(defvar *replay-agenda* t
+  "Bound by REPLAY-BLACKBOARD: NIL leaves the journaled KSARs out.")
+
 (defvar *replay-discarded* nil
   "Bound by REPLAY-BLACKBOARD to a table name → workspace of the workspaces the
    journal discarded: one that is off the board can still be written, by a
@@ -121,6 +124,18 @@
      (lambda (board changes)
        (%journal-section-changes ctx root board changes)))
     ctx))
+
+(defun disable-blackboard-journal (bb)
+  "Detach the journal of BB's root board; true when there was one.
+
+   From here on nothing of the board or its workspaces is journaled, and the
+   registry no longer holds the board, so a board that is done can be
+   collected. The journal keeps its events and is not closed. Call it when the
+   writers are done: an update that runs meanwhile may be journaled or not."
+  (let ((root (find-root-bb bb)))
+    (remove-section-write-interceptor root 'blackboard-journal)
+    (conc:with-lock (*board-journals-lock*)
+      (remhash root *board-journals*))))
 
 (defun make-journaled-blackboard (&key journal task task-id (max-concurrency 4))
   (let ((bb (make-blackboard :max-concurrency max-concurrency)))
@@ -334,7 +349,7 @@
          (cancel-workspace ws))))
     ((equal name "snapshot-blackboard")
      (%restore-snapshot board r))
-    ((equal name "enqueue-ksar")
+    ((and *replay-agenda* (equal name "enqueue-ksar"))
      (let* ((ws-name (getf r :workspace))
             (ws (and ws-name (%replayed-workspace board ws-name)))
             (target (or (and ws (workspace-blackboard ws)) board))
@@ -471,14 +486,19 @@
   (loop for (name result) in (getf r :steps)
         do (%apply-board-step board name result)))
 
-(defun replay-blackboard (journal &key blackboard task task-id)
+(defun replay-blackboard (journal &key blackboard task task-id (agenda t))
   "Rebuild BOARD (sections + agenda + workspace tree) from JOURNAL.
    TASK defaults to id \"blackboard\".
 
    With a snapshot in JOURNAL (SNAPSHOT-BLACKBOARD) the replay starts from the
    newest one and applies the events after it; the events before it are not
-   applied. Without one every event is applied, oldest first."
+   applied. Without one every event is applied, oldest first.
+
+   AGENDA NIL leaves the agenda empty: the sections and the workspaces come
+   back, and no KSAR does, one that ran already included. Replay itself never
+   activates a watcher of BLACKBOARD."
   (let* ((*replaying-blackboard* t)
+         (*replay-agenda* agenda)
          (*replay-discarded* (make-hash-table :test 'equal))
          (task (or task (make-durable-task :id (or task-id "blackboard"))))
          (bb (or blackboard (make-blackboard)))

@@ -31,6 +31,8 @@ SQL durability is `task-backend-sql` under the same journal handle.
 - **Nested forks** (0.5.0). `"fork-workspace"` has `:board`, the name of the workspace whose board was forked, or NIL for the root. Replay forks from that board, so the workspace inherits from it and merges into it. An event without `:board` (before 0.5.0) replays as a child of the root, as it did.
 - **Discard and cancel** (0.5.0). `discard-workspace` and `cancel-workspace` are `"discard-workspace"` and `"cancel-workspace"` events (`:name`; the `:reason` of a cancel is not kept). Replay takes the workspace off the board, or marks it `:cancelled` and drops its KSARs. What a handler still writes to a discarded workspace replays too, and stays off the board.
 - **Names.** The journal knows a workspace by its name. Discard a workspace before you fork another with the same name: replay skips a fork whose name is on the board.
+- **Without the agenda** (0.6.0). `(replay-blackboard journal :agenda nil)` restores the sections and the workspaces and no KSAR, so that what already ran does not run again. With `:blackboard` the watchers of that board are not activated by the replay, whatever `:agenda` is.
+- **Detach** (0.6.0). `disable-blackboard-journal` takes the journal off a board: nothing is journaled from then on, and the board can be collected. The journal keeps its events and stays open.
 - `enqueue-ksar`, `fork-workspace` and the `"merge-workspace"`, `"discard-workspace"` and `"cancel-workspace"` events are appended after the call returns.
 
 ## Snapshots
