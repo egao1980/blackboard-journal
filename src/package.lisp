@@ -1,6 +1,7 @@
 (defpackage #:blackboard-journal
   (:use #:cl #:blackboard-protocol #:task-protocol)
   (:nicknames #:stack-blackboard-journal)
+  (:local-nicknames (#:conc #:concurrency-protocol))
   (:export #:blackboard-journal
            #:make-blackboard-journal
            #:blackboard-journal-p
