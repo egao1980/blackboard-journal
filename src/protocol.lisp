@@ -32,9 +32,59 @@
    journal discarded: one that is off the board can still be written, by a
    handler that runs in it or by the merge of a workspace forked from it.")
 
+(defvar *section-events* (conc:make-weak-hash-table :test 'eq :weakness :key)
+  "Board, a root or a workspace's → hash table from section key to the last
+   event of the section on that board: (number kind metadata). Made from the
+   journaled events alone, as they are appended or replayed. Guarded by
+   *SECTION-EVENTS-LOCK*.")
+
+(defvar *section-events-lock* (conc:make-lock :name "section-events"))
+
+(defun %note-section-event (board key kind number metadata)
+  (conc:with-lock (*section-events-lock*)
+    (let ((events (or (gethash board *section-events*)
+                      (setf (gethash board *section-events*)
+                            (make-hash-table :test 'equal)))))
+      (setf (gethash key events) (list number kind metadata)))))
+
+(defun %note-changes (board changes number metadata)
+  "Note the event NUMBER for CHANGES, (:write key value) and (:remove key)."
+  (loop for (kind key) in changes
+        do (%note-section-event board key kind number metadata)))
+
+(defun %section-events (board)
+  "The last event of each section of BOARD, as (key number kind metadata)."
+  (conc:with-lock (*section-events-lock*)
+    (let ((events (gethash board *section-events*)))
+      (when events
+        (loop for key being the hash-keys of events using (hash-value event)
+              collect (cons key event))))))
+
+(defun section-last-event (bb key)
+  "The journal event that wrote or removed the section KEY of BB last. Values:
+   its number, the metadata it has now (ENABLE-BLACKBOARD-JOURNAL :METADATA,
+   ANNOTATE-SECTION), and :WRITE or :REMOVE. All NIL when BB has no such event.
+
+   The number is stable: it is the same after a replay, a snapshot and a
+   compaction, and a later event of the journal has a larger one. All sections
+   of one update have the same event. BB is a root or a workspace's board; a
+   workspace has the events of its own writes, not those of its parent. Read it
+   inside UPDATE-SECTIONS of BB for the event of the value read there."
+  (destructuring-bind (&optional number kind metadata)
+      (conc:with-lock (*section-events-lock*)
+        (let ((events (gethash bb *section-events*)))
+          (and events (gethash key events))))
+    (values number metadata kind)))
+
+(defun %note-annotation (board key metadata)
+  (%note-section-event board key :write (section-last-event board key) metadata))
+
 (defclass blackboard-journal ()
   ((journal :initarg :journal :accessor blackboard-journal-journal)
    (task :initarg :task :accessor blackboard-journal-task)
+   (metadata :initform nil :accessor %journal-metadata
+             :documentation "Function of a board and its section changes: the
+   metadata of their event, or NIL.")
    (lock :initform (conc:make-lock :name "blackboard-journal")
          :reader %journal-lock)
    (event-count :initform 0 :accessor %journal-event-count
@@ -89,7 +139,7 @@
             :key (lambda (event) (or (%step-number event) 0))
             :initial-value (length events))))
 
-(defun enable-blackboard-journal (bb journal &key task task-id)
+(defun enable-blackboard-journal (bb journal &key task task-id metadata)
   "Attach JOURNAL as the persistence spine of BB (keyed by the root board).
 
    From here on every section update of BB and of its workspaces is journaled
@@ -97,6 +147,12 @@
    before the commit: an update the journal cannot record signals and changes
    nothing. The interceptor is added last; one added after it can still refuse
    an update that is already in the journal, so add gates before this call.
+
+   METADATA is a function of the board written and its list of SECTION-CHANGE,
+   called once per update for a plist to keep in its event (who wrote, why), or
+   NIL for none; SECTION-LAST-EVENT reads it back. It is called by the
+   interceptor, in the writing thread with the board's lock held: it must be
+   quick and must not read or write the board.
 
    One context per journal and task at a time: the count that numbers the
    events is read from JOURNAL here and kept in the context afterwards."
@@ -113,7 +169,8 @@
       (let ((*task* task)
             (*journal* journal))
         (ensure-task-running task journal))
-      (setf (%journal-event-count ctx) (%journal-count journal task))
+      (setf (%journal-metadata ctx) metadata
+            (%journal-event-count ctx) (%journal-count journal task))
       (dolist (ws workspaces)
         (setf (gethash (workspace-blackboard ws) (%journal-workspace-names ctx))
               (workspace-name ws))))
@@ -137,10 +194,11 @@
     (conc:with-lock (*board-journals-lock*)
       (remhash root *board-journals*))))
 
-(defun make-journaled-blackboard (&key journal task task-id (max-concurrency 4))
+(defun make-journaled-blackboard (&key journal task task-id metadata
+                                    (max-concurrency 4))
   (let ((bb (make-blackboard :max-concurrency max-concurrency)))
     (enable-blackboard-journal bb (or journal (make-in-memory-journal))
-                               :task task :task-id task-id)
+                               :task task :task-id task-id :metadata metadata)
     bb))
 
 (defun board-journal-ctx (bb)
@@ -211,24 +269,56 @@
 (defun %journal-section-changes (ctx root board changes)
   "The section-write interceptor: runs in the lock of BOARD, before the commit.
    One write or one removal keeps the event of 0.1.0; anything else is one
-   \"update-sections\" event."
+   \"update-sections\" event. The event has :METADATA when there is some."
   (when (and changes (not *replaying-blackboard*))
-    (let ((workspace (%workspace-name-of ctx root board))
-          (change (first changes)))
-      (cond
-        ((rest changes)
-         (%append-step ctx "update-sections"
-                       (list :workspace workspace
-                             :changes (mapcar #'%change-plist changes))))
-        ((eq (section-change-kind change) :write)
-         (%append-step ctx "write-section"
-                       (list :workspace workspace
-                             :key (section-change-key change)
-                             :value (section-change-value change))))
-        (t
-         (%append-step ctx "remove-section"
-                       (list :workspace workspace
-                             :key (section-change-key change))))))))
+    (let* ((workspace (%workspace-name-of ctx root board))
+           (change (first changes))
+           (metadata (and (%journal-metadata ctx)
+                          (funcall (%journal-metadata ctx) board changes)))
+           (tail (and metadata (list :metadata metadata)))
+           (event
+             (cond
+               ((rest changes)
+                (%append-step ctx "update-sections"
+                              (list* :workspace workspace
+                                     :changes (mapcar #'%change-plist changes)
+                                     tail)))
+               ((eq (section-change-kind change) :write)
+                (%append-step ctx "write-section"
+                              (list* :workspace workspace
+                                     :key (section-change-key change)
+                                     :value (section-change-value change)
+                                     tail)))
+               (t
+                (%append-step ctx "remove-section"
+                              (list* :workspace workspace
+                                     :key (section-change-key change)
+                                     tail))))))
+      (%note-changes board (mapcar #'%change-plist changes)
+                     (%step-number event) metadata))))
+
+(defun annotate-section (bb key metadata)
+  "Give the section KEY of BB the metadata METADATA in place of what it has,
+   and return METADATA. The value and the number of its last event stay, and no
+   watcher fires: for what is known about a section that did not change, such
+   as a new reason for the same value. Journaled as one event and replayed.
+   Signals BLACKBOARD-ERROR when BB has no journal or no section KEY."
+  (let* ((root (find-root-bb bb))
+         (ctx (or (board-journal-ctx root)
+                  (error 'blackboard-error
+                         :message "an annotation on a board that has no journal"))))
+    (update-sections
+     bb
+     (lambda (update)
+       (unless (section-bound-p update key)
+         (error 'blackboard-error
+                :message (format nil "an annotation of the section ~s, which is not there"
+                                 key)))
+       (%append-step ctx "annotate-section"
+                     (list :workspace (%workspace-name-of ctx root bb)
+                           :key key :metadata metadata))
+       (%note-annotation bb key metadata)))
+    metadata))
 
 (defmethod enqueue-ksar :around ((bb blackboard) ksar)
   (if (and *replaying-blackboard* (not *replay-apply-agenda*))
@@ -310,18 +400,29 @@
            (:write (write-section update key value))
            (:remove (remove-section update key))))))))
 
-(defun %apply-board-step (board name r)
+(defun %step-changes (name r)
+  "The changes of a journaled section update, (:write key value) and
+   (:remove key)."
+  (cond
+    ((equal name "write-section")
+     (list (list :write (getf r :key) (getf r :value))))
+    ((equal name "remove-section")
+     (list (list :remove (getf r :key))))
+    (t (getf r :changes))))
+
+(defun %apply-board-step (board name r &optional number)
   "Apply the board step NAME with its journaled result R to the root BOARD.
    A step with another name is ignored."
   (cond
-    ((equal name "write-section")
-     (write-section (%target-board board (getf r :workspace))
-                    (getf r :key) (getf r :value)))
-    ((equal name "remove-section")
-     (remove-section (%target-board board (getf r :workspace)) (getf r :key)))
-    ((equal name "update-sections")
-     (%apply-changes (%target-board board (getf r :workspace))
-                     (getf r :changes)))
+    ((member name '("write-section" "remove-section" "update-sections")
+             :test #'equal)
+     (let ((target (%target-board board (getf r :workspace)))
+           (changes (%step-changes name r)))
+       (%apply-changes target changes)
+       (%note-changes target changes number (getf r :metadata))))
+    ((equal name "annotate-section")
+     (%note-annotation (%target-board board (getf r :workspace))
+                       (getf r :key) (getf r :metadata)))
     ((equal name "fork-workspace")
      (unless (get-workspace board (getf r :name))
        ;; An event before 0.5.0 has no :BOARD: a child of the root.
@@ -374,7 +475,8 @@
      (dolist (step (%snapshot-step-events event))
        (apply-board-event board step)))
     (step-completed
-     (%apply-board-step board (step-name event) (step-result event))))
+     (%apply-board-step board (step-name event) (step-result event)
+                        (%step-number event))))
   board)
 
 ;;; Snapshots. A snapshot is the board step "snapshot-blackboard": the root's
@@ -390,47 +492,48 @@
 
 (defun %retained-steps (events tail-length pending-ids)
   "What a snapshot keeps of EVENTS besides the root's sections, as a list of
-   (name result), oldest first.
+   (name result number), oldest first.
 
    Kept: each fork, each update of a workspace, each merge, discard and
    cancel, and the KSARs that are still to run. A merge is kept as :COMMITTED:
    the root's sections in the snapshot already have what it wrote. A KSAR is
    still to run when its id is in PENDING-IDS (the agenda, read before the last
    TAIL-LENGTH events were appended) or when it is one of those last events."
-  (let ((kept nil)                      ; (in-tail-p name result), newest first
+  (let ((kept nil)               ; (in-tail-p name result number), newest first
         (tail-start (- (length events) tail-length)))
     (loop for event in events
           for position from 0
           for in-tail-p = (>= position tail-start)
           when (typep event 'step-completed)
             do (let ((name (step-name event))
-                     (r (step-result event)))
+                     (r (step-result event))
+                     (number (%step-number event)))
                  (cond
                    ((equal name "snapshot-blackboard")
-                    (setf kept (loop for (step-name step-result)
-                                       in (reverse (getf r :steps))
-                                     collect (list in-tail-p
-                                                   step-name step-result))))
+                    (setf kept (loop for step in (reverse (getf r :steps))
+                                     collect (cons in-tail-p step))))
                    ((member name '("write-section" "remove-section"
-                                   "update-sections")
+                                   "update-sections" "annotate-section")
                             :test #'equal)
                     (when (getf r :workspace)
-                      (push (list in-tail-p name r) kept)))
+                      (push (list in-tail-p name r number) kept)))
                    ((equal name "merge-workspace")
                     (push (list in-tail-p name
                                 (list :name (getf r :name)
                                       :strategy (getf r :strategy)
-                                      :committed t))
+                                      :committed t)
+                                number)
                           kept))
                    ((member name '("fork-workspace" "discard-workspace"
                                    "cancel-workspace" "enqueue-ksar")
                             :test #'equal)
-                    (push (list in-tail-p name r) kept)))))
-    (loop for (in-tail-p name r) in (nreverse kept)
+                    (push (list in-tail-p name r number) kept)))))
+    (loop for (in-tail-p . step) in (nreverse kept)
+          for (name r) = step
           when (or in-tail-p
                    (not (equal name "enqueue-ksar"))
                    (member (getf r :id) pending-ids :test #'equal))
-            collect (list name r))))
+            collect step)))
 
 (defun snapshot-blackboard (bb &key compact)
   "Append a snapshot of BB's board to its journal, as one event, and return
@@ -473,6 +576,8 @@
                                                  pending-ids)))
                     (%append-step-locked ctx "snapshot-blackboard"
                                          (list :sections sections
+                                               :events (canonicalize-value
+                                                        (%section-events root))
                                                :steps steps)))))))))
     (values event
             (when compact
@@ -480,11 +585,13 @@
 
 (defun %restore-snapshot (board r)
   "Put the journaled snapshot R on the root BOARD: its sections as one update,
-   then the steps it kept."
+   the last events of them, then the steps it kept."
   (%apply-changes board (loop for (key value) in (getf r :sections)
                               collect (list :write key value)))
-  (loop for (name result) in (getf r :steps)
-        do (%apply-board-step board name result)))
+  (loop for (key number kind metadata) in (getf r :events)
+        do (%note-section-event board key kind number metadata))
+  (loop for (name result number) in (getf r :steps)
+        do (%apply-board-step board name result number)))
 
 (defun replay-blackboard (journal &key blackboard task task-id (agenda t))
   "Rebuild BOARD (sections + agenda + workspace tree) from JOURNAL.
