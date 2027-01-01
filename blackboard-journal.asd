@@ -1,5 +1,5 @@
 (defsystem "blackboard-journal"
-  :version "0.2.0"
+  :version "0.3.0"
   :description "task-protocol journal adapter for blackboard-protocol"
   :author "Nikolai Matiushev"
   :license "MIT"

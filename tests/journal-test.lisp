@@ -284,3 +284,165 @@
                     (workspace-blackboard (get-workspace again "child"))
                     :b)))
         (ng (section-bound-p again :b))))))
+
+;;; Issue #5: a journal compacted by task-protocol, snapshots, compaction.
+
+(deftest journal-compacted-by-task-protocol-replays
+  ;; COMPACT-JOURNAL folds the board steps into one JOURNAL-SNAPSHOT event.
+  (let* ((journal (task:make-in-memory-journal))
+         (bb (make-journaled-blackboard :journal journal :task-id "compact")))
+    (write-section bb :a 1)
+    (write-section bb :b 2)
+    (write-section (workspace-blackboard (fork-workspace bb "child")) :c 3)
+    (remove-section bb :b)
+    (task:compact-journal journal (board-journal-task bb))
+    (ok (= 1 (length (task:journal-events journal (board-journal-task bb)))))
+    (write-section bb :d 4)
+    (let ((replayed (replay-blackboard journal :task-id "compact")))
+      (ok (equal '((:a . 1) (:d . 4)) (%section-alist replayed)))
+      (ok (equal '((:a . 1) (:c . 3) (:d . 4))
+                 (%section-alist
+                  (workspace-blackboard (get-workspace replayed "child"))))
+          "the workspace shows the root's sections under its own")
+      ;; The numbering goes on after the events the snapshot stands for.
+      (enable-blackboard-journal replayed journal :task-id "compact")
+      (write-section replayed :e 5)
+      (ok (equal "write-section/8"
+                 (third (first (last (%board-steps replayed)))))))))
+
+(defun %workspace-state (bb)
+  "Each workspace of BB as (name status sections), by name."
+  (sort (mapcar (lambda (ws)
+                  (list (workspace-name ws) (workspace-status ws)
+                        (%section-alist (workspace-blackboard ws))))
+                (list-workspaces bb))
+        #'string< :key #'first))
+
+(defun %busy-board (journal task-id)
+  "A journaled board with root sections, an open workspace that wrote and
+   removed, a merged workspace and one pending KSAR."
+  (let* ((bb (make-journaled-blackboard :journal journal :task-id task-id))
+         (open (workspace-blackboard (fork-workspace bb "open")))
+         (done (fork-workspace bb "done")))
+    (write-section bb :a 1)
+    (write-section bb :b "two")
+    (write-section bb :gone 0)
+    (write-section open :a 10)
+    (write-section open :w '(1 2))
+    (remove-section open :b)
+    (write-section (workspace-blackboard done) :m 5)
+    (merge-workspace done)
+    (remove-section bb :gone)
+    (enqueue-ksar bb (make-ksar :watcher-id 'echo :priority 3
+                                :triggered-key :a))
+    bb))
+
+(defun %same-board-p (bb replayed)
+  (and (equal (%section-alist bb) (%section-alist replayed))
+       (equal (%workspace-state bb) (%workspace-state replayed))
+       (= (agenda-size bb) (agenda-size replayed))))
+
+(deftest journal-snapshot-is-one-event-and-replays
+  (let* ((journal (task:make-in-memory-journal))
+         (bb (%busy-board journal "snap"))
+         (before (length (%board-steps bb)))
+         (event (snapshot-blackboard bb)))
+    (ok (typep event 'task:step-completed))
+    (ok (= (1+ before) (length (%board-steps bb))))
+    (ok (equal "snapshot-blackboard" (first (first (last (%board-steps bb))))))
+    (ok (%same-board-p bb (replay-blackboard journal :task-id "snap")))
+    ;; The tail: the root, the open workspace, a new one, the agenda.
+    (write-section bb :a 2)
+    (remove-section bb :b)
+    (write-section (workspace-blackboard (get-workspace bb "open")) :late t)
+    (merge-workspace (get-workspace bb "open"))
+    (write-section (workspace-blackboard (fork-workspace bb "new")) :n 1)
+    (enqueue-ksar bb (make-ksar :watcher-id 'echo :triggered-key :b))
+    (let ((replayed (replay-blackboard journal :task-id "snap")))
+      (ok (%same-board-p bb replayed))
+      (ok (= 2 (agenda-size replayed)))
+      (ng (section-bound-p replayed :b))
+      ;; A context on the replayed board goes on numbering.
+      (enable-blackboard-journal replayed journal :task-id "snap")
+      (write-section replayed :z 26)
+      (let ((keys (mapcar #'third (%board-steps replayed))))
+        (ok (= (length keys)
+               (length (remove-duplicates keys :test #'equal))))))))
+
+(deftest journal-replay-starts-at-the-newest-snapshot
+  ;; What is before the newest snapshot is not applied: the sections :old and
+  ;; :older are in no snapshot that counts.
+  (let ((journal (task:make-in-memory-journal)))
+    (%record-steps
+     journal "newest"
+     '(("write-section" :workspace nil :key :older :value 1)
+       ("snapshot-blackboard" :sections ((:old 1)) :steps nil)
+       ("write-section" :workspace nil :key :old :value 2)
+       ("snapshot-blackboard"
+        :sections ((:a 1) (:b 2))
+        :steps (("fork-workspace" (:name "child" :parent nil :max-steps nil))
+                ("write-section" (:workspace "child" :key :c :value 3))))
+       ("write-section" :workspace nil :key :b :value 20)
+       ("remove-section" :workspace nil :key :a)))
+    (let ((replayed (replay-blackboard journal :task-id "newest")))
+      (ok (equal '((:b . 20)) (%section-alist replayed)))
+      (ok (equal '(("child" :active ((:b . 20) (:c . 3))))
+                 (%workspace-state replayed))))))
+
+(deftest journal-second-snapshot-keeps-the-workspaces-of-the-first
+  (let* ((journal (task:make-in-memory-journal))
+         (bb (%busy-board journal "twice")))
+    (snapshot-blackboard bb)
+    (write-section bb :a 3)
+    (snapshot-blackboard bb)
+    (write-section bb :c 4)
+    (ok (%same-board-p bb (replay-blackboard journal :task-id "twice")))))
+
+(deftest journal-snapshot-leaves-out-a-ksar-that-is-done
+  (let* ((journal (task:make-in-memory-journal))
+         (bb (make-journaled-blackboard :journal journal :task-id "ksars"))
+         (ws (fork-workspace bb "child")))
+    (enqueue-ksar bb (make-ksar :watcher-id 'echo :triggered-key :a))
+    (enqueue-ksar bb (make-ksar :watcher-id 'echo :triggered-key :b
+                                :workspace ws
+                                :blackboard (workspace-blackboard ws)))
+    ;; Cancelling the workspace takes its KSAR off the agenda.
+    (cancel-workspace ws)
+    (ok (= 1 (agenda-size bb)))
+    (snapshot-blackboard bb)
+    (enqueue-ksar bb (make-ksar :watcher-id 'echo :triggered-key :c))
+    (let ((replayed (replay-blackboard journal :task-id "ksars")))
+      (ok (equal '(:a :c)
+                 (sort (mapcar #'ksar-triggered-key (agenda-contents replayed))
+                       #'string<))))))
+
+(deftest journal-snapshot-under-writers-replays-memory
+  (let* ((journal (task:make-in-memory-journal))
+         (bb (make-journaled-blackboard :journal journal :task-id "racing"))
+         (child (workspace-blackboard (fork-workspace bb "child"))))
+    (write-section bb :n 0)
+    (write-section child :n 0)
+    (let ((writers (list (conc:make-thread
+                          (lambda () (%count-concurrently bb :n :threads 4))
+                          :name "root-writers")
+                         (conc:make-thread
+                          (lambda () (%count-concurrently child :n :threads 4))
+                          :name "workspace-writers"))))
+      (dotimes (i 20)
+        (snapshot-blackboard bb))
+      (mapc #'conc:join-thread writers))
+    (let ((replayed (replay-blackboard journal :task-id "racing")))
+      (ok (eql 600 (read-section bb :n)))
+      (ok (%same-board-p bb replayed)))))
+
+(deftest journal-snapshot-inside-a-compacted-journal-replays
+  (let* ((journal (task:make-in-memory-journal))
+         (bb (%busy-board journal "both")))
+    (snapshot-blackboard bb)
+    (write-section bb :a 7)
+    (task:compact-journal journal (board-journal-task bb))
+    (write-section bb :c 8)
+    (ok (%same-board-p bb (replay-blackboard journal :task-id "both")))))
+
+(deftest journal-snapshot-needs-a-journal
+  (ok (signals (snapshot-blackboard (make-blackboard)) 'blackboard-error)))
