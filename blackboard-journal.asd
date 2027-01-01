@@ -1,5 +1,5 @@
 (defsystem "blackboard-journal"
-  :version "0.6.0"
+  :version "0.7.0"
   :description "task-protocol journal adapter for blackboard-protocol"
   :author "Nikolai Matiushev"
   :license "MIT"
@@ -17,7 +17,8 @@
   :pathname "tests"
   :serial t
   :components ((:file "package")
-               (:file "journal-test"))
+               (:file "journal-test")
+               (:file "metadata-test"))
   :perform (test-op (o c)
              (unless (symbol-call :rove :run c)
                (error "tests failed for ~A" (component-name c)))))

@@ -16,6 +16,8 @@
            #:apply-board-event
            #:*replaying-blackboard*
            #:snapshot-blackboard
-           #:disable-blackboard-journal))
+           #:disable-blackboard-journal
+           #:section-last-event
+           #:annotate-section))
 
 (in-package #:blackboard-journal)

@@ -27,6 +27,7 @@ SQL durability is `task-backend-sql` under the same journal handle.
 - **Add gates first.** Interceptors run in the order they were added. One added after `enable-blackboard-journal` can refuse an update that is already in the journal.
 - **Events.** A single write is `"write-section"` (`:workspace :key :value`), a single removal `"remove-section"` (`:workspace :key`), as in 0.1.0. An update of several sections is `"update-sections"` (`:workspace`, `:changes` as `(:write key value)` / `(:remove key)`). An update that changes nothing is not journaled.
 - **Merge.** The sections a merge changes are journaled as its parent's update. The `"merge-workspace"` event that follows carries `:committed t`: replay completes the workspace and does not merge the sections again, so a `:fail-on-conflict` merge answered by a restart replays as it was answered. A `"merge-workspace"` event of 0.1.0 (no `:committed`) is replayed by merging.
+- **Metadata** ([below](#who-wrote-and-why)). An event of a section update has `:metadata` when the board was given a function for it and it returned some.
 - **Numbering.** The context counts the events of its task. It reads the journal once, in `enable-blackboard-journal`; an append does not read the history. Use one context per journal and task at a time.
 - **Nested forks** (0.5.0). `"fork-workspace"` has `:board`, the name of the workspace whose board was forked, or NIL for the root. Replay forks from that board, so the workspace inherits from it and merges into it. An event without `:board` (before 0.5.0) replays as a child of the root, as it did.
 - **Discard and cancel** (0.5.0). `discard-workspace` and `cancel-workspace` are `"discard-workspace"` and `"cancel-workspace"` events (`:name`; the `:reason` of a cancel is not kept). Replay takes the workspace off the board, or marks it `:cancelled` and drops its KSARs. What a handler still writes to a discarded workspace replays too, and stays off the board.
@@ -34,6 +35,23 @@ SQL durability is `task-backend-sql` under the same journal handle.
 - **Without the agenda** (0.6.0). `(replay-blackboard journal :agenda nil)` restores the sections and the workspaces and no KSAR, so that what already ran does not run again. With `:blackboard` the watchers of that board are not activated by the replay, whatever `:agenda` is.
 - **Detach** (0.6.0). `disable-blackboard-journal` takes the journal off a board: nothing is journaled from then on, and the board can be collected. The journal keeps its events and stays open.
 - `enqueue-ksar`, `fork-workspace` and the `"merge-workspace"`, `"discard-workspace"` and `"cancel-workspace"` events are appended after the call returns.
+
+## Who wrote, and why
+
+```lisp
+(defvar *who* nil)
+(let ((bb (stack-blackboard-journal:make-journaled-blackboard
+           :journal journal
+           :metadata (lambda (board changes) (declare (ignore board changes)) *who*))))
+  (let ((*who* '(:author "ann")))
+    (stack-blackboard:write-section bb :plan "P"))
+  (stack-blackboard-journal:section-last-event bb :plan)) ; → 2, (:author "ann"), :WRITE
+```
+
+- **`:metadata`** of `enable-blackboard-journal` and `make-journaled-blackboard`: a function of the board and its `section-change` list, called once per update, in the writing thread with the board's lock held. The plist it returns is kept in the event of the update, so a write and its author are one event. Metadata that cannot be serialized refuses the write, like a value.
+- **`(section-last-event board key)`** → the number of the event that wrote or removed the section last, its metadata, and `:write` or `:remove`. The number names that version of the section: it is the same after a replay, a snapshot and a compaction. A replayed board answers like the one that was journaled.
+- **`(annotate-section board key metadata)`** replaces the metadata of a section that did not change, as an `"annotate-section"` event. The value and the number stay and no watcher fires.
+- A snapshot keeps the last event of each section. One taken before 0.7.0 does not have them: its sections answer NIL until they are written again.
 
 ## Snapshots
 
