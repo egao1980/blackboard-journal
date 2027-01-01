@@ -64,6 +64,7 @@ SQL durability is `task-backend-sql` under the same journal handle.
 ```
 
 - **One event.** `snapshot-blackboard` appends the board step `"snapshot-blackboard"`: the root's sections (`:sections`, as `(key value)`) and what else the board is made of (`:steps`, as `(name result)`): each fork, each update of a workspace, each merge, discard and cancel, each KSAR still on the agenda. A workspace comes back with its own writes, its removals and its status.
+- **Sensitive names** (0.8.2). The last event of a section is kept with the key in a vector, so that the redaction of the journal leaves its number alone when the key is, say, `:team/secrets` (#20).
 - **Replay starts from the newest snapshot** and applies the events after it. The events before it are not applied. A journal with no snapshot replays as before, every event, oldest first; journals of 0.1.0 and 0.2.0 replay unchanged.
 - **The agenda.** Without a snapshot, replay puts back every KSAR that was ever enqueued. A snapshot keeps only the ones on the agenda when it was taken.
 - **Where it stands in the journal.** The snapshot is taken with the root board's lock held: writers of the root wait, and the snapshot is the board at its place in the journal. It reads the events since the last snapshot once, so take one when the tail has grown, not on every write.

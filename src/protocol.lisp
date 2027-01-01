@@ -641,18 +641,28 @@
                     (%append-step-locked ctx "snapshot-blackboard"
                                          (list :sections sections
                                                :events (canonicalize-value
-                                                        (%section-events root))
+                                                        ;; a vector holds names: the
+                                                        ;; redaction keeps the number
+                                                        ;; after :team/secrets
+                                                        (loop for (key . event) in (%section-events root)
+                                                              collect (cons (vector key) event)))
                                                :steps steps)))))))))
     (values event
             (when compact
               (delete-task-events-before journal task (event-seq event))))))
+
+(defun %snapshot-events (r)
+  "The last events of the sections in the snapshot R, as %SECTION-EVENTS gives
+   them. The key is in a vector, or bare in a snapshot before 0.8.2."
+  (loop for (key . event) in (getf r :events)
+        collect (cons (if (simple-vector-p key) (svref key 0) key) event)))
 
 (defun %restore-snapshot (board r)
   "Put the journaled snapshot R on the root BOARD: its sections as one update,
    the last events of them, then the steps it kept."
   (%apply-changes board (loop for (key value) in (getf r :sections)
                               collect (list :write key value)))
-  (loop for (key number kind metadata since) in (getf r :events)
+  (loop for (key number kind metadata since) in (%snapshot-events r)
         do (%note-section-event board key kind number metadata since))
   (loop for (name result number) in (getf r :steps)
         do (%apply-board-step board name result number)))
@@ -682,7 +692,7 @@
 (defun %snapshot-changes (r seen)
   "The last change of each section in the snapshot R, as SECTION-CHANGES gives
    them, but for those in SEEN, a table from section key to the last event."
-  (loop for (key number kind metadata) in (getf r :events)
+  (loop for (key number kind metadata) in (%snapshot-events r)
         unless (eql number (gethash key seen))
           collect (list :event number :time nil :kind kind :key key
                         :value (second (assoc key (getf r :sections) :test #'equal))
