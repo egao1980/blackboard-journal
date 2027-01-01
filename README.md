@@ -35,12 +35,15 @@ SQL durability is `task-backend-sql` under the same journal handle.
 ```lisp
 (stack-blackboard-journal:snapshot-blackboard bb)   ; → the journal event
 (stack-blackboard-journal:replay-blackboard journal) ; starts from it
+(stack-blackboard-journal:snapshot-blackboard bb :compact t) ; → event, events removed
 ```
 
 - **One event.** `snapshot-blackboard` appends the board step `"snapshot-blackboard"`: the root's sections (`:sections`, as `(key value)`) and what else the board is made of (`:steps`, as `(name result)`): each fork, each update of a workspace, each merge, each KSAR still on the agenda. A workspace comes back with its own writes, its removals and its status.
 - **Replay starts from the newest snapshot** and applies the events after it. The events before it are not applied. A journal with no snapshot replays as before, every event, oldest first; journals of 0.1.0 and 0.2.0 replay unchanged.
 - **The agenda.** Without a snapshot, replay puts back every KSAR that was ever enqueued. A snapshot keeps only the ones on the agenda when it was taken.
 - **Where it stands in the journal.** The snapshot is taken with the root board's lock held: writers of the root wait, and the snapshot is the board at its place in the journal. It reads the events since the last snapshot once, so take one when the tail has grown, not on every write.
+- **Compaction.** `:compact t` removes the events before the snapshot from the journal (`task-protocol:delete-task-events-before`, task-protocol 0.10.0) and returns their number as the second value. An event appended while the snapshot was taken is after it and stays. The journal then holds the snapshot and the tail, and a replay reads no more than that. The task's `task-started` event goes with the rest; `enable-blackboard-journal` on the shortened journal appends a new one. A journal backend with no `delete-task-events-before` method signals, and the snapshot stays in the journal.
+- **Measured** (in-memory journal, 100 000 writes, SBCL 2.6.11, Windows): replay of the whole history 33 ms; from a snapshot at its end 3.9 ms (the history is still read); after `:compact t` 0.05 ms. Taking the snapshot: 4.9 ms.
 - **`task-protocol:compact-journal`.** Its `journal-snapshot` event keeps the board steps; replay applies them, oldest first (0.2.0 gave an empty board). It does not shorten a board's history.
 - **Numbering.** `enable-blackboard-journal` continues from the largest number in a board step's key, so a journal that lost its oldest events does not reuse a key.
 

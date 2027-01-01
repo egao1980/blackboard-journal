@@ -446,3 +446,48 @@
 
 (deftest journal-snapshot-needs-a-journal
   (ok (signals (snapshot-blackboard (make-blackboard)) 'blackboard-error)))
+
+(deftest journal-snapshot-compact-drops-the-events-before-it
+  (let* ((journal (task:make-in-memory-journal))
+         (bb (%busy-board journal "drop"))
+         (task (board-journal-task bb))
+         (before (length (task:journal-events journal task))))
+    (multiple-value-bind (event removed) (snapshot-blackboard bb :compact t)
+      (ok (typep event 'task:step-completed))
+      (ok (eql before removed) "every event before the snapshot is removed")
+      (ok (equal '("snapshot-blackboard") (mapcar #'first (%board-steps bb)))))
+    (ok (%same-board-p bb (replay-blackboard journal :task-id "drop")))
+    (write-section bb :a 2)
+    (merge-workspace (get-workspace bb "open"))
+    (let ((replayed (replay-blackboard journal :task-id "drop")))
+      (ok (%same-board-p bb replayed))
+      ;; A context on the shortened journal numbers on from the snapshot.
+      (enable-blackboard-journal replayed journal :task-id "drop")
+      (write-section replayed :z 26)
+      (ok (equal (format nil "write-section/~d" (+ before 5))
+                 (third (first (last (%board-steps replayed)))))))
+    ;; Without :COMPACT the journal keeps its events.
+    (let ((count (length (task:journal-events journal task))))
+      (ok (null (nth-value 1 (snapshot-blackboard bb))))
+      (ok (= (1+ count) (length (task:journal-events journal task)))))))
+
+(deftest journal-snapshot-compact-under-writers-replays-memory
+  (let* ((journal (task:make-in-memory-journal))
+         (bb (make-journaled-blackboard :journal journal :task-id "dropping"))
+         (child (workspace-blackboard (fork-workspace bb "child"))))
+    (write-section bb :n 0)
+    (write-section child :n 0)
+    (let ((writers (list (conc:make-thread
+                          (lambda () (%count-concurrently bb :n :threads 4))
+                          :name "root-writers")
+                         (conc:make-thread
+                          (lambda () (%count-concurrently child :n :threads 4))
+                          :name "workspace-writers"))))
+      (dotimes (i 20)
+        (snapshot-blackboard bb :compact t))
+      (mapc #'conc:join-thread writers))
+    (ok (eql 600 (read-section bb :n)))
+    (ok (%same-board-p bb (replay-blackboard journal :task-id "dropping")))
+    (ok (< (length (task:journal-events journal (board-journal-task bb)))
+           1203)
+        "the journal is shorter than its history")))
