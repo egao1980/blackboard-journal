@@ -491,3 +491,152 @@
     (ok (< (length (task:journal-events journal (board-journal-task bb)))
            1203)
         "the journal is shorter than its history")))
+
+;;; Issue #9: nested forks, discard-workspace and cancel-workspace.
+
+(defun %nested-board (journal task-id)
+  "A journaled board with workspaces forked from workspaces, one merged into
+   the workspace it was forked from, one discarded and one cancelled."
+  (let* ((bb (make-journaled-blackboard :journal journal :task-id task-id))
+         (outer (fork-workspace bb "outer"))
+         (outer-board (workspace-blackboard outer))
+         (inner (fork-workspace outer-board "inner" :parent outer))
+         (merged (fork-workspace outer-board "merged" :parent outer))
+         (gone (fork-workspace bb "gone"))
+         (stopped (fork-workspace bb "stopped")))
+    (write-section bb :base 0)
+    (write-section outer-board :x 1)
+    (write-section (workspace-blackboard inner) :y 2)
+    (write-section (workspace-blackboard merged) :m 3)
+    (merge-workspace merged)
+    (write-section (workspace-blackboard gone) :g 4)
+    (enqueue-ksar bb (make-ksar :watcher-id 'echo :triggered-key :s
+                                :workspace stopped
+                                :blackboard (workspace-blackboard stopped)))
+    (enqueue-ksar bb (make-ksar :watcher-id 'echo :triggered-key :base))
+    (discard-workspace gone)
+    (cancel-workspace stopped :reason "not needed")
+    bb))
+
+(defun %replay-of (journal task-id)
+  (replay-blackboard journal :task-id task-id))
+
+(deftest-parametrize journal-nested-fork-replays
+    ((snapshot) :ids ("events" "snapshot" "compacted") (nil) (:keep) (:compact))
+  (let* ((journal (task:make-in-memory-journal))
+         (bb (%nested-board journal "nested")))
+    (when snapshot
+      (snapshot-blackboard bb :compact (eq snapshot :compact)))
+    (let* ((replayed (%replay-of journal "nested"))
+           (inner (workspace-blackboard (get-workspace replayed "inner"))))
+      (ok (%same-board-p bb replayed))
+      (ok (eql 1 (read-section inner :x)))
+      ;; The merge went to the outer workspace, not to the root.
+      (ok (eql 3 (read-section inner :m)))
+      (ng (section-bound-p replayed :m))
+      ;; A later write to the outer workspace shows in the inner one.
+      (write-section (workspace-blackboard (get-workspace replayed "outer"))
+                     :x 10)
+      (ok (eql 10 (read-section inner :x)))
+      (merge-workspace (get-workspace replayed "inner"))
+      (ng (section-bound-p replayed :y)))))
+
+(deftest-parametrize journal-discard-and-cancel-replay
+    ((snapshot) :ids ("events" "snapshot" "compacted") (nil) (:keep) (:compact))
+  (let* ((journal (task:make-in-memory-journal))
+         (bb (%nested-board journal "stopped")))
+    (when snapshot
+      (snapshot-blackboard bb :compact (eq snapshot :compact)))
+    (let ((replayed (%replay-of journal "stopped")))
+      (ng (get-workspace replayed "gone"))
+      (ok (eq :cancelled
+              (workspace-status (get-workspace replayed "stopped"))))
+      ;; The KSAR of the cancelled workspace left the agenda.
+      (ok (= 1 (agenda-size bb) (agenda-size replayed))))))
+
+(deftest journal-discard-and-cancel-are-one-event-each
+  (let* ((journal (task:make-in-memory-journal))
+         (bb (make-journaled-blackboard :journal journal :task-id "events")))
+    (discard-workspace (fork-workspace bb "gone"))
+    (cancel-workspace (fork-workspace bb "stopped"))
+    (ok (equal '(("fork-workspace" (:name "gone" :parent nil :max-steps nil
+                                    :board nil))
+                 ("discard-workspace" (:name "gone"))
+                 ("fork-workspace" (:name "stopped" :parent nil :max-steps nil
+                                    :board nil))
+                 ("cancel-workspace" (:name "stopped")))
+               (mapcar (lambda (step) (subseq step 0 2))
+                       (%board-steps bb))))))
+
+(deftest journal-reused-name-of-a-discarded-workspace-replays
+  (let* ((journal (task:make-in-memory-journal))
+         (bb (make-journaled-blackboard :journal journal :task-id "reuse"))
+         (first (fork-workspace bb "w")))
+    (write-section (workspace-blackboard first) :old 1)
+    (discard-workspace first)
+    (write-section (workspace-blackboard (fork-workspace bb "w")) :new 2)
+    (let ((replayed (%replay-of journal "reuse")))
+      (ok (%same-board-p bb replayed))
+      (ng (section-bound-p (workspace-blackboard (get-workspace replayed "w"))
+                           :old)))))
+
+(deftest-parametrize journal-work-in-a-discarded-workspace-replays
+    ((snapshot) :ids ("events" "snapshot") (nil) (:keep))
+  ;; A handler may still hold the board of a workspace that was discarded.
+  (let* ((journal (task:make-in-memory-journal))
+         (bb (make-journaled-blackboard :journal journal :task-id "late"))
+         (gone (fork-workspace bb "gone"))
+         (inner (fork-workspace (workspace-blackboard gone) "inner")))
+    (discard-workspace gone)
+    (write-section (workspace-blackboard gone) :late 1)
+    (fork-workspace (workspace-blackboard gone) "later")
+    (when snapshot (snapshot-blackboard bb))
+    (let ((replayed (%replay-of journal "late")))
+      (ok (eql 1 (read-section (workspace-blackboard inner) :late)))
+      (ok (%same-board-p bb replayed)))))
+
+(deftest journal-merge-of-a-cancelled-workspace-replays
+  (let* ((journal (task:make-in-memory-journal))
+         (bb (make-journaled-blackboard :journal journal :task-id "anyway"))
+         (ws (fork-workspace bb "w")))
+    (write-section (workspace-blackboard ws) :a 1)
+    (cancel-workspace ws)
+    (handler-bind ((workspace-error #'continue))
+      (merge-workspace ws))
+    (let ((replayed (%replay-of journal "anyway")))
+      (ok (eql 1 (read-section replayed :a)))
+      (ok (%same-board-p bb replayed)))))
+
+(deftest journal-nested-merge-answer-leaves-the-outer-workspace-alone
+  ;; The parent's value was kept: the outer workspace still inherits it.
+  (let* ((journal (task:make-in-memory-journal))
+         (bb (make-journaled-blackboard :journal journal :task-id "kept"))
+         (outer (fork-workspace bb "outer"))
+         (inner (fork-workspace (workspace-blackboard outer) "inner")))
+    (write-section bb :k 1)
+    (write-section (workspace-blackboard inner) :k 2)
+    (handler-bind ((workspace-merge-conflict
+                     (lambda (c) (declare (ignore c)) (invoke-use-parent))))
+      (merge-workspace inner :strategy :fail-on-conflict))
+    (write-section bb :k 5)
+    (let ((replayed (%replay-of journal "kept")))
+      (ok (eql 5 (read-section (workspace-blackboard outer) :k)))
+      (ok (%same-board-p bb replayed)))))
+
+(deftest journal-of-0.4.0-with-nested-forks-replays-as-before
+  ;; No :board in the fork event: the board of the fork is not known, and the
+  ;; workspace is a child of the root.
+  (let ((journal (task:make-in-memory-journal)))
+    (%record-steps
+     journal "old"
+     '(("fork-workspace" :name "outer" :parent nil :max-steps nil)
+       ("fork-workspace" :name "inner" :parent "outer" :max-steps 3)
+       ("write-section" :workspace "outer" :key :x :value 1)
+       ("write-section" :workspace "inner" :key :y :value 2)
+       ("merge-workspace" :name "inner" :strategy :overwrite :committed t)))
+    (let* ((replayed (%replay-of journal "old"))
+           (inner (get-workspace replayed "inner")))
+      (ng (section-bound-p (workspace-blackboard inner) :x))
+      (ok (eq :completed (workspace-status inner)))
+      (ok (eql 3 (workspace-max-steps inner)))
+      (ng (section-bound-p replayed :y)))))

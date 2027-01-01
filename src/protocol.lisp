@@ -1,7 +1,8 @@
 (in-package #:blackboard-journal)
 
 ;;; Single persistence spine: section updates, KSAR agenda, workspace
-;;; fork/merge are task-protocol journal events. Replay rebuilds the board.
+;;; fork/merge/discard/cancel are task-protocol journal events. Replay
+;;; rebuilds the board.
 ;;; A snapshot is one more event of the same journal, not a second store.
 ;;;
 ;;; Order. A section update is journaled by a section-write interceptor:
@@ -23,9 +24,10 @@
 (defvar *replay-apply-agenda* nil
   "When T during replay, ENQUEUE-KSAR is allowed through.")
 
-(defvar *replay-merge-changes* nil
-  "Bound to a box (a list of one list) while replay redoes a journaled merge;
-   the changes that merge commits are pushed into it, to be undone.")
+(defvar *replay-discarded* nil
+  "Bound by REPLAY-BLACKBOARD to a table name → workspace of the workspaces the
+   journal discarded: one that is off the board can still be written, by a
+   handler that runs in it or by the merge of a workspace forked from it.")
 
 (defclass blackboard-journal ()
   ((journal :initarg :journal :accessor blackboard-journal-journal)
@@ -228,8 +230,9 @@
                                   :step (ksar-step ksar))))))
 
 (defmethod fork-workspace :around ((bb blackboard) name &key parent max-steps)
-  (let ((ws (call-next-method))
-        (ctx (board-journal-ctx bb)))
+  (let* ((ctx (board-journal-ctx bb))
+         (board (and ctx (%workspace-name-of ctx (find-root-bb bb) bb)))
+         (ws (call-next-method)))
     (when ctx
       (conc:with-lock ((%journal-lock ctx))
         (setf (gethash (workspace-blackboard ws) (%journal-workspace-names ctx))
@@ -237,7 +240,8 @@
       (%append-step ctx "fork-workspace"
                     (list :name name
                           :parent (%parent-name parent)
-                          :max-steps max-steps)))
+                          :max-steps max-steps
+                          :board board)))
     ws))
 
 (defmethod merge-workspace :around ((ws workspace) &key (strategy :overwrite))
@@ -251,9 +255,27 @@
                                 :strategy strategy
                                 :committed t)))))
 
+(defmethod discard-workspace :around ((ws workspace))
+  (prog1 (call-next-method)
+    (%append-board-step (find-root-bb (workspace-blackboard ws))
+                        "discard-workspace"
+                        (list :name (workspace-name ws)))))
+
+(defmethod cancel-workspace :around ((ws workspace) &key reason)
+  (declare (ignore reason))
+  (prog1 (call-next-method)
+    (%append-board-step (find-root-bb (workspace-blackboard ws))
+                        "cancel-workspace"
+                        (list :name (workspace-name ws)))))
+
+(defun %replayed-workspace (root name)
+  "The workspace NAME of ROOT, or the one the replay has discarded, or NIL."
+  (or (get-workspace root name)
+      (and *replay-discarded* (gethash name *replay-discarded*))))
+
 (defun %target-board (root workspace-name)
   (if workspace-name
-      (let ((ws (get-workspace root workspace-name)))
+      (let ((ws (%replayed-workspace root workspace-name)))
         (unless ws
           (error 'workspace-error
                  :message (format nil "unknown workspace ~s during replay"
@@ -273,26 +295,6 @@
            (:write (write-section update key value))
            (:remove (remove-section update key))))))))
 
-(defun %undo-change (change)
-  (if (section-change-old-bound-p change)
-      (list :write (section-change-key change) (section-change-old-value change))
-      (list :remove (section-change-key change))))
-
-(defun %complete-merged-workspace (root ws)
-  "Complete WS on replay and leave the sections as they are: what its merge
-   changed was journaled, and replayed, as an update of its parent. The merge
-   is redone and the changes it commits are put back."
-  (let ((*replay-merge-changes* (list nil)))
-    (add-section-write-interceptor
-     root '%replay-merge
-     (lambda (board changes)
-       (when *replay-merge-changes*
-         (push (cons board changes) (first *replay-merge-changes*)))))
-    (unwind-protect (merge-workspace ws :strategy :overwrite)
-      (remove-section-write-interceptor root '%replay-merge))
-    (loop for (board . changes) in (first *replay-merge-changes*)
-          do (%apply-changes board (mapcar #'%undo-change changes)))))
-
 (defun %apply-board-step (board name r)
   "Apply the board step NAME with its journaled result R to the root BOARD.
    A step with another name is ignored."
@@ -307,21 +309,34 @@
                      (getf r :changes)))
     ((equal name "fork-workspace")
      (unless (get-workspace board (getf r :name))
-       (fork-workspace board (getf r :name)
+       ;; An event before 0.5.0 has no :BOARD: a child of the root.
+       (fork-workspace (%target-board board (getf r :board)) (getf r :name)
                        :parent (getf r :parent)
                        :max-steps (getf r :max-steps))))
     ((equal name "merge-workspace")
      (let ((ws (get-workspace board (getf r :name))))
        (when (and ws (not (eq (workspace-status ws) :completed)))
          (if (getf r :committed)
-             (%complete-merged-workspace board ws)
+             ;; What the merge changed was journaled, and replayed, as an
+             ;; update of the board it merged into.
+             (setf (workspace-status ws) :completed)
              ;; An event of 0.1.0: the merge is all the journal has.
              (merge-workspace ws :strategy (or (getf r :strategy) :overwrite))))))
+    ((equal name "discard-workspace")
+     (let ((ws (get-workspace board (getf r :name))))
+       (when ws
+         (when *replay-discarded*
+           (setf (gethash (getf r :name) *replay-discarded*) ws))
+         (discard-workspace ws))))
+    ((equal name "cancel-workspace")
+     (let ((ws (get-workspace board (getf r :name))))
+       (when ws
+         (cancel-workspace ws))))
     ((equal name "snapshot-blackboard")
      (%restore-snapshot board r))
     ((equal name "enqueue-ksar")
      (let* ((ws-name (getf r :workspace))
-            (ws (and ws-name (get-workspace board ws-name)))
+            (ws (and ws-name (%replayed-workspace board ws-name)))
             (target (or (and ws (workspace-blackboard ws)) board))
             (*replay-apply-agenda* t))
        (enqueue-ksar board (make-ksar :id (getf r :id)
@@ -362,11 +377,11 @@
   "What a snapshot keeps of EVENTS besides the root's sections, as a list of
    (name result), oldest first.
 
-   Kept: each fork, each update of a workspace, each merge, and the KSARs that
-   are still to run. A merge is kept as :COMMITTED: the root's sections in the
-   snapshot already have what it wrote. A KSAR is still to run when its id is
-   in PENDING-IDS (the agenda, read before the last TAIL-LENGTH events were
-   appended) or when it is one of those last events."
+   Kept: each fork, each update of a workspace, each merge, discard and
+   cancel, and the KSARs that are still to run. A merge is kept as :COMMITTED:
+   the root's sections in the snapshot already have what it wrote. A KSAR is
+   still to run when its id is in PENDING-IDS (the agenda, read before the last
+   TAIL-LENGTH events were appended) or when it is one of those last events."
   (let ((kept nil)                      ; (in-tail-p name result), newest first
         (tail-start (- (length events) tail-length)))
     (loop for event in events
@@ -392,7 +407,8 @@
                                       :strategy (getf r :strategy)
                                       :committed t))
                           kept))
-                   ((member name '("fork-workspace" "enqueue-ksar")
+                   ((member name '("fork-workspace" "discard-workspace"
+                                   "cancel-workspace" "enqueue-ksar")
                             :test #'equal)
                     (push (list in-tail-p name r) kept)))))
     (loop for (in-tail-p name r) in (nreverse kept)
@@ -463,6 +479,7 @@
    newest one and applies the events after it; the events before it are not
    applied. Without one every event is applied, oldest first."
   (let* ((*replaying-blackboard* t)
+         (*replay-discarded* (make-hash-table :test 'equal))
          (task (or task (make-durable-task :id (or task-id "blackboard"))))
          (bb (or blackboard (make-blackboard)))
          (events (%expand-events (journal-events journal task)))
