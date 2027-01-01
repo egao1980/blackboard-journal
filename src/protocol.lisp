@@ -265,6 +265,14 @@
     ((typep parent 'workspace) (workspace-name parent))
     (t parent)))
 
+(defun %mixed-step (result number)
+  "RESULT, with its NUMBER when it is all symbols: in such a list the redaction
+   of the journal hides what follows a sensitive name, :token, and the step
+   would lose a key (#18)."
+  (if (and result (every #'symbolp result))
+      (append result (list :number number))
+      result))
+
 (defun %append-step-locked (ctx name result)
   "Append the board step NAME with RESULT as the next event of CTX's task.
    The caller holds the lock of CTX."
@@ -276,7 +284,7 @@
          (event (make-instance 'step-completed
                                :task-id (durable-task-id task)
                                :name name
-                               :result result
+                               :result (%mixed-step result number)
                                :idempotency-key
                                (format nil "~a/~d" name number))))
     (append-event journal event)

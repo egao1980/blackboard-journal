@@ -751,3 +751,19 @@
          (ws (fork-workspace bb "w")))
     (ok (disable-blackboard-journal (workspace-blackboard ws)))
     (ok (null (board-journal bb)))))
+
+(deftest-parametrize journal-symbol-sections-with-a-sensitive-name-replay
+    ((key value)
+     :ids ("t" "nil" "keyword" "sensitive-value")
+     (:token t) (:token nil) (:secrets :done) (:plan :secret))
+  ;; #18: (:workspace nil :key :token :value t) is all symbols
+  (let* ((journal (task:make-in-memory-journal))
+         (bb (make-journaled-blackboard :journal journal :task-id "t"))
+         (ws (progn (write-section bb key value)
+               (fork-workspace bb :secret-work))))
+    (write-section (workspace-blackboard ws) key value)
+    (let* ((replayed (%replay-of journal "t"))
+           (fork (get-workspace replayed :secret-work)))
+      (ok (equal (list value t) (multiple-value-list (read-section replayed key))))
+      (ok fork)
+      (ok (eq value (read-section (workspace-blackboard fork) key))))))
