@@ -32,6 +32,29 @@
    journal discarded: one that is off the board can still be written, by a
    handler that runs in it or by the merge of a workspace forked from it.")
 
+(defvar *fork-numbers* (conc:make-weak-hash-table :test 'eq :weakness :key)
+  "Workspace board → fork step number. Survives reattaching a replayed board.")
+
+(defvar *replay-forks* nil
+  "During replay, fork step number → workspace, including displaced workspaces.")
+
+(defvar *incremental-forks* (conc:make-weak-hash-table :test 'eq :weakness :key)
+  "Root → fork table for callers applying events one at a time.")
+
+(defun %fork-number (board)
+  (conc:with-lock (*board-journals-lock*)
+    (gethash board *fork-numbers*)))
+
+(defun %remember-fork (ws number)
+  (when number
+    (conc:with-lock (*board-journals-lock*)
+      (setf (gethash (workspace-blackboard ws) *fork-numbers*) number)))
+  ws)
+
+(defun %with-fork-number (board result)
+  (let ((id (and board (%fork-number board))))
+    (if id (list* :workspace-id id result) result)))
+
 (defvar *section-events* (conc:make-weak-hash-table :test 'eq :weakness :key)
   "Board, a root or a workspace's → hash table from section key to the last
    event of the section on that board: (number kind metadata). Made from the
@@ -255,10 +278,12 @@
       (conc:with-lock ((%journal-lock ctx))
         (%append-step-locked ctx name result)))))
 
-(defun %append-board-step (bb name result)
+(defun %append-board-step (bb name result &optional workspace)
   (let ((ctx (board-journal-ctx bb)))
     (when ctx
-      (%append-step ctx name result))))
+      (%append-step ctx name
+                    (%with-fork-number (and workspace (workspace-blackboard workspace))
+                                       result)))))
 
 (defun %change-plist (change)
   (ecase (section-change-kind change)
@@ -275,7 +300,7 @@
            (change (first changes))
            (metadata (and (%journal-metadata ctx)
                           (funcall (%journal-metadata ctx) board changes)))
-           (tail (and metadata (list :metadata metadata)))
+           (tail (%with-fork-number board (and metadata (list :metadata metadata))))
            (event
              (cond
                ((rest changes)
@@ -315,8 +340,9 @@
                 :message (format nil "an annotation of the section ~s, which is not there"
                                  key)))
        (%append-step ctx "annotate-section"
-                     (list :workspace (%workspace-name-of ctx root bb)
-                           :key key :metadata metadata))
+                     (%with-fork-number bb
+                                        (list :workspace (%workspace-name-of ctx root bb)
+                                              :key key :metadata metadata)))
        (%note-annotation bb key metadata)))
     metadata))
 
@@ -332,7 +358,8 @@
                                   :triggered-key (ksar-triggered-key ksar)
                                   :priority (ksar-priority ksar)
                                   :status (ksar-status ksar)
-                                  :step (ksar-step ksar))))))
+                                  :step (ksar-step ksar))
+                            (ksar-workspace ksar)))))
 
 (defmethod fork-workspace :around ((bb blackboard) name &key parent max-steps)
   (let* ((ctx (board-journal-ctx bb))
@@ -341,12 +368,15 @@
     (when ctx
       (conc:with-lock ((%journal-lock ctx))
         (setf (gethash (workspace-blackboard ws) (%journal-workspace-names ctx))
-              (workspace-name ws)))
-      (%append-step ctx "fork-workspace"
-                    (list :name name
-                          :parent (%parent-name parent)
-                          :max-steps max-steps
-                          :board board)))
+              (workspace-name ws))
+        (unless *replaying-blackboard*
+          ;; Allocate the fork identity and the event number under one lock.
+          (let* ((id (1+ (%journal-event-count ctx)))
+                 (result (list :name name :parent (%parent-name parent)
+                               :max-steps max-steps :board board :fork-id id)))
+            (%append-step-locked ctx "fork-workspace"
+                                 (canonicalize-value (%with-fork-number bb result)))
+            (%remember-fork ws id)))))
     ws))
 
 (defmethod merge-workspace :around ((ws workspace) &key (strategy :overwrite))
@@ -358,29 +388,33 @@
       (%append-board-step root "merge-workspace"
                           (list :name (workspace-name ws)
                                 :strategy strategy
-                                :committed t)))))
+                                :committed t) ws))))
 
 (defmethod discard-workspace :around ((ws workspace))
   (prog1 (call-next-method)
     (%append-board-step (find-root-bb (workspace-blackboard ws))
                         "discard-workspace"
-                        (list :name (workspace-name ws)))))
+                        (list :name (workspace-name ws)) ws)))
 
 (defmethod cancel-workspace :around ((ws workspace) &key reason)
   (declare (ignore reason))
   (prog1 (call-next-method)
     (%append-board-step (find-root-bb (workspace-blackboard ws))
                         "cancel-workspace"
-                        (list :name (workspace-name ws)))))
+                        (list :name (workspace-name ws)) ws)))
 
-(defun %replayed-workspace (root name)
-  "The workspace NAME of ROOT, or the one the replay has discarded, or NIL."
-  (or (get-workspace root name)
-      (and *replay-discarded* (gethash name *replay-discarded*))))
+(defun %replayed-workspace (root name id)
+  "Resolve a numbered fork exactly. Older events only have a name."
+  (if id
+      (or (gethash id *replay-forks*)
+          (error 'workspace-error
+                 :message (format nil "unknown fork ~d of ~s during replay" id name)))
+      (or (get-workspace root name)
+          (and *replay-discarded* (gethash name *replay-discarded*)))))
 
-(defun %target-board (root workspace-name)
+(defun %target-board (root workspace-name id)
   (if workspace-name
-      (let ((ws (%replayed-workspace root workspace-name)))
+      (let ((ws (%replayed-workspace root workspace-name id)))
         (unless ws
           (error 'workspace-error
                  :message (format nil "unknown workspace ~s during replay"
@@ -416,21 +450,27 @@
   (cond
     ((member name '("write-section" "remove-section" "update-sections")
              :test #'equal)
-     (let ((target (%target-board board (getf r :workspace)))
+     (let ((target (%target-board board (getf r :workspace) (getf r :workspace-id)))
            (changes (%step-changes name r)))
        (%apply-changes target changes)
        (%note-changes target changes number (getf r :metadata))))
     ((equal name "annotate-section")
-     (%note-annotation (%target-board board (getf r :workspace))
+     (%note-annotation (%target-board board (getf r :workspace) (getf r :workspace-id))
                        (getf r :key) (getf r :metadata)))
     ((equal name "fork-workspace")
-     (unless (get-workspace board (getf r :name))
-       ;; An event before 0.5.0 has no :BOARD: a child of the root.
-       (fork-workspace (%target-board board (getf r :board)) (getf r :name)
-                       :parent (getf r :parent)
-                       :max-steps (getf r :max-steps))))
+     (let ((id (getf r :fork-id))
+           (key (getf r :name)))
+       (when (if id (not (gethash id *replay-forks*)) (not (get-workspace board key)))
+         (let* ((source (%target-board board (getf r :board) (getf r :workspace-id)))
+                (ws (fork-workspace source key :parent (getf r :parent)
+                                               :max-steps (getf r :max-steps))))
+           ;; A legacy fork also has a step number. Keep it for new
+           ;; references written after the journal is reattached.
+           (when (or id number)
+             (setf (gethash (or id number) *replay-forks*)
+                   (%remember-fork ws (or id number))))))))
     ((equal name "merge-workspace")
-     (let ((ws (get-workspace board (getf r :name))))
+     (let ((ws (%replayed-workspace board (getf r :name) (getf r :workspace-id))))
        (when (and ws (not (eq (workspace-status ws) :completed)))
          (if (getf r :committed)
              ;; What the merge changed was journaled, and replayed, as an
@@ -439,20 +479,20 @@
              ;; An event of 0.1.0: the merge is all the journal has.
              (merge-workspace ws :strategy (or (getf r :strategy) :overwrite))))))
     ((equal name "discard-workspace")
-     (let ((ws (get-workspace board (getf r :name))))
+     (let ((ws (%replayed-workspace board (getf r :name) (getf r :workspace-id))))
        (when ws
          (when *replay-discarded*
            (setf (gethash (getf r :name) *replay-discarded*) ws))
          (discard-workspace ws))))
     ((equal name "cancel-workspace")
-     (let ((ws (get-workspace board (getf r :name))))
+     (let ((ws (%replayed-workspace board (getf r :name) (getf r :workspace-id))))
        (when ws
          (cancel-workspace ws))))
     ((equal name "snapshot-blackboard")
      (%restore-snapshot board r))
     ((and *replay-agenda* (equal name "enqueue-ksar"))
      (let* ((ws-name (getf r :workspace))
-            (ws (and ws-name (%replayed-workspace board ws-name)))
+            (ws (and ws-name (%replayed-workspace board ws-name (getf r :workspace-id))))
             (target (or (and ws (workspace-blackboard ws)) board))
             (*replay-apply-agenda* t))
        (enqueue-ksar board (make-ksar :id (getf r :id)
@@ -470,14 +510,19 @@
    A board step is applied as it was journaled. A JOURNAL-SNAPSHOT of
    TASK-PROTOCOL:COMPACT-JOURNAL applies the board steps it holds, oldest
    first. Any other event is ignored."
-  (typecase event
-    (journal-snapshot
-     (dolist (step (%snapshot-step-events event))
-       (apply-board-event board step)))
-    (step-completed
-     (%apply-board-step board (step-name event) (step-result event)
-                        (%step-number event))))
-  board)
+  (let ((*replay-forks*
+          (or *replay-forks*
+              (conc:with-lock (*board-journals-lock*)
+                (or (gethash board *incremental-forks*)
+                    (setf (gethash board *incremental-forks*) (make-hash-table)))))))
+    (typecase event
+      (journal-snapshot
+       (dolist (step (%snapshot-step-events event))
+         (apply-board-event board step)))
+      (step-completed
+       (%apply-board-step board (step-name event) (step-result event)
+                          (%step-number event))))
+    board))
 
 ;;; Snapshots. A snapshot is the board step "snapshot-blackboard": the root's
 ;;; sections as they are, and what else the board is made of as the steps that
@@ -519,9 +564,7 @@
                       (push (list in-tail-p name r number) kept)))
                    ((equal name "merge-workspace")
                     (push (list in-tail-p name
-                                (list :name (getf r :name)
-                                      :strategy (getf r :strategy)
-                                      :committed t)
+                                (if (getf r :committed) r (list* :committed t r))
                                 number)
                           kept))
                    ((member name '("fork-workspace" "discard-workspace"
@@ -606,6 +649,7 @@
    activates a watcher of BLACKBOARD."
   (let* ((*replaying-blackboard* t)
          (*replay-agenda* agenda)
+         (*replay-forks* (make-hash-table))
          (*replay-discarded* (make-hash-table :test 'equal))
          (task (or task (make-durable-task :id (or task-id "blackboard"))))
          (bb (or blackboard (make-blackboard)))
