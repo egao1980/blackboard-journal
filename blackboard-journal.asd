@@ -1,10 +1,10 @@
 (defsystem "blackboard-journal"
-  :version "0.3.0"
+  :version "0.4.0"
   :description "task-protocol journal adapter for blackboard-protocol"
   :author "Nikolai Matiushev"
   :license "MIT"
   :depends-on ((:version "blackboard-protocol" "0.6.0")
-               (:version "task-protocol" "0.9.1")
+               (:version "task-protocol" "0.10.0")
                (:version "concurrency-protocol" "0.5.0"))
   :serial t
   :pathname "src"

@@ -401,7 +401,7 @@
                    (member (getf r :id) pending-ids :test #'equal))
             collect (list name r))))
 
-(defun snapshot-blackboard (bb)
+(defun snapshot-blackboard (bb &key compact)
   "Append a snapshot of BB's board to its journal, as one event, and return
    the event. REPLAY-BLACKBOARD then starts from it: the events before the
    newest snapshot are not applied.
@@ -411,7 +411,12 @@
    the root board's lock held, so it is the board at its place in the journal;
    writers of the root wait for it, and it reads the events since the last
    snapshot once. A KSAR that left the agenda before the snapshot is not in
-   it. Signals BLACKBOARD-ERROR when BB has no journal."
+   it. Signals BLACKBOARD-ERROR when BB has no journal.
+
+   With COMPACT the events before the snapshot are then removed from the
+   journal (TASK-PROTOCOL:DELETE-TASK-EVENTS-BEFORE), and the second value is
+   their number; an event appended meanwhile is after the snapshot and stays.
+   A journal that cannot remove them signals, and the snapshot stays in it."
   (let* ((root (find-root-bb bb))
          (ctx (or (board-journal-ctx root)
                   (error 'blackboard-error
@@ -420,20 +425,27 @@
          (task (blackboard-journal-task ctx))
          (count-before (conc:with-lock ((%journal-lock ctx))
                          (%journal-event-count ctx)))
-         (pending-ids (mapcar #'ksar-id (agenda-contents root))))
-    (update-sections
-     root
-     (lambda (update)
-       (let ((sections (canonicalize-value
-                        (loop for key in (list-sections update)
-                              collect (list key (read-section update key))))))
-         (conc:with-lock ((%journal-lock ctx))
-           (let* ((events (%expand-events (journal-events journal task)))
-                  (tail-length (- (%journal-event-count ctx) count-before))
-                  (steps (%retained-steps events tail-length pending-ids)))
-             (%append-step-locked ctx "snapshot-blackboard"
-                                  (list :sections sections
-                                        :steps steps)))))))))
+         (pending-ids (mapcar #'ksar-id (agenda-contents root)))
+         (event
+           (update-sections
+            root
+            (lambda (update)
+              (let ((sections
+                      (canonicalize-value
+                       (loop for key in (list-sections update)
+                             collect (list key (read-section update key))))))
+                (conc:with-lock ((%journal-lock ctx))
+                  (let* ((events (%expand-events (journal-events journal task)))
+                         (tail-length (- (%journal-event-count ctx)
+                                         count-before))
+                         (steps (%retained-steps events tail-length
+                                                 pending-ids)))
+                    (%append-step-locked ctx "snapshot-blackboard"
+                                         (list :sections sections
+                                               :steps steps)))))))))
+    (values event
+            (when compact
+              (delete-task-events-before journal task (event-seq event))))))
 
 (defun %restore-snapshot (board r)
   "Put the journaled snapshot R on the root BOARD: its sections as one update,
